@@ -10,7 +10,7 @@ OBS 直播风向识别（obs-websocket 抓源，默认 4 次/秒）
     python3 obs_live_wind_reader.py --obs-source "视频采集设备"
 
 取帧走 obs-websocket 的 GetSourceScreenshot（1920×1080 JPEG q90，可用
-NSSR_JPG_QUALITY 覆盖）：
+NSS_JPG_QUALITY 覆盖）：
 不依赖摄像头驱动、不占摄像头，也不需要"启动虚拟摄像机"。
 
 依赖：numpy + Pillow + obsws-python。
@@ -63,8 +63,8 @@ FPS = 4.0                          # 识别频率（次/秒）—— 单拍耗�
 #   **显示侧完全没动**：悬浮窗仍旧每 80ms 刷一次（`Overlay._poll`），只是每拍拿到的状态新了。
 #   角度的 EMA 时间常数、跳变阈值、各处"连续 N 拍"的判据都按 _frames() 等价换算，
 #   所以看起来不该比以前更抖。上限：OBS 抓图 4~5 次/秒没压力，再往上通常被它的截屏路径卡住。
-#   想改：NSSR_FPS=2（回老节奏）或 3/5/6（夹在 1~6）。
-_fps_env = os.environ.get("NSSR_FPS", "").strip()
+#   想改：NSS_FPS=2（回老节奏）或 3/5/6（夹在 1~6）。
+_fps_env = os.environ.get("NSS_FPS", "").strip()
 if _fps_env:
     try:
         FPS = max(1.0, min(6.0, float(_fps_env)))
@@ -77,14 +77,14 @@ def _frames(seconds: float) -> int:
     return max(1, int(round(seconds * FPS)))
 
 
-QUALITY = 90                       # OBS 抓图 JPEG 质量（可用环境变量 NSSR_JPG_QUALITY 覆盖）
+QUALITY = 90                       # OBS 抓图 JPEG 质量（可用环境变量 NSS_JPG_QUALITY 覆盖）
 # 取值依据（2026-10-15 实机实测，1920×1080 采集卡源）：
 #   q100 请求 395ms + 解码 22ms = 整拍 459ms，体积 1773KB
 #   q90  请求 124ms + 解码  9ms = 整拍 178ms，体积  418KB   ← 2.6 倍，体积 -76%
 #   识别部分三档完全一样（都是 43ms，质量只影响传输与解码）。
 #   精度：静态 20 帧 + 转视角 60 帧，q90 定位/校验 80/80、风速零错、φ 相对 q100 中位偏 2.3°、
 #   **0 次 180° 反向**；q95 反而丢了 1 帧。历史上 q80 曾统计出"反向多 3/4"，所以停在 90 不再往下。
-QUALITY_ENV = "NSSR_JPG_QUALITY"   # 想回退/再压：NSSR_JPG_QUALITY=100（或 80）启动即可
+QUALITY_ENV = "NSS_JPG_QUALITY"   # 想回退/再压：NSS_JPG_QUALITY=100（或 80）启动即可
 try:
     _q_env = int(os.environ.get(QUALITY_ENV, "").strip() or QUALITY)
     QUALITY = max(50, min(100, _q_env))
@@ -222,10 +222,10 @@ def _obs_ws_defaults() -> dict:
 
     开了「身份验证」时，客户端必须带对密码才能连 —— 我们在这里自动读出来。
     密码在配置里是 base64；顺手兼容几个键名（server_password / auth_password / password）。
-    另外支持用环境变量覆盖：NSSR_OBS_HOST / NSSR_OBS_PORT / NSSR_OBS_PASSWORD
+    另外支持用环境变量覆盖：NSS_OBS_HOST / NSS_OBS_PORT / NSS_OBS_PASSWORD
     （读不到配置文件时，玩家设一个环境变量就能连，不用改代码）。
     """
-    cfg = {"host": os.environ.get("NSSR_OBS_HOST") or "127.0.0.1",
+    cfg = {"host": os.environ.get("NSS_OBS_HOST") or "127.0.0.1",
            "port": 4455, "password": "", "from": "默认值"}
     for path in _obs_ws_config_paths():
         try:
@@ -246,14 +246,14 @@ def _obs_ws_defaults() -> dict:
                 cfg["password"] = raw          # 已经是明文
         cfg["from"] = path
         break
-    if os.environ.get("NSSR_OBS_PORT"):
+    if os.environ.get("NSS_OBS_PORT"):
         try:
-            cfg["port"] = int(os.environ["NSSR_OBS_PORT"])
-            cfg["from"] = "环境变量 NSSR_OBS_PORT"
+            cfg["port"] = int(os.environ["NSS_OBS_PORT"])
+            cfg["from"] = "环境变量 NSS_OBS_PORT"
         except Exception:
             pass
-    if os.environ.get("NSSR_OBS_PASSWORD"):
-        cfg["password"] = os.environ["NSSR_OBS_PASSWORD"]
+    if os.environ.get("NSS_OBS_PASSWORD"):
+        cfg["password"] = os.environ["NSS_OBS_PASSWORD"]
     return cfg
 
 
@@ -265,7 +265,7 @@ def _probe_port(host: str, port: int) -> str:
                     f"OBS → 工具 → WebSocket 服务器设置里取消「启用身份验证」并点「应用」")
     except Exception:
         return (f"TCP {host}:{port} 完全连不上 → OBS 没启动、没勾「启用 WebSocket 服务器」，"
-                f"或端口不是 {port}（改过端口就设环境变量 NSSR_OBS_PORT=新端口）")
+                f"或端口不是 {port}（改过端口就设环境变量 NSS_OBS_PORT=新端口）")
 
 
 def _allow_local_direct() -> None:
@@ -353,7 +353,7 @@ class ObsWebSocketSource:
                 hint = ("\n  提示：OBS 开着「身份验证」，但没能自动读到密码。两种解法：\n"
                         "        1) OBS → 工具 → WebSocket 服务器设置 → 取消勾选「启用身份验证」\n"
                         "           （只监听本机，够安全）；\n"
-                        "        2) 或设环境变量 NSSR_OBS_PASSWORD=你的密码 后再启动。")
+                        "        2) 或设环境变量 NSS_OBS_PASSWORD=你的密码 后再启动。")
             elif ("refused" in low or "10061" in low or "timed out" in low
                   or "timeout" in low or "unreachable" in low or "no route" in low
                   or "operation not permitted" in low):
@@ -361,7 +361,7 @@ class ObsWebSocketSource:
                         "        1) OBS 正在运行；\n"
                         "        2) OBS → 工具 → WebSocket 服务器设置 → 勾选「启用 WebSocket 服务器」；\n"
                         f"        3) 程序和 OBS 在同一台机器上（虚拟机/宿主机算两台；"
-                        f"换机器就设 NSSR_OBS_HOST=那台的IP）。")
+                        f"换机器就设 NSS_OBS_HOST=那台的IP）。")
             raise RuntimeError(f"连不上 OBS WebSocket（{self.host}:{port}）：{why}\n"
                                f"  {_probe_port(self.host, port)}{hint}") from exc
         # 连上之后的挑源/打印，万一再出任何岔子（例如 Windows 上打印源名时编码炸了），

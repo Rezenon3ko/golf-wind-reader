@@ -5,13 +5,13 @@ NSS 高尔夫风向 —— 桌面悬浮窗（Tkinter）
 
 用一个置顶的小窗口显示识别结果，不用盯着命令行。
 
-    python3 overlay.py                    # 默认 4 次/秒（NSSR_FPS 可调）
+    python3 overlay.py                    # 默认 4 次/秒（NSS_FPS 可调）
     python3 overlay.py --alpha 0.5        # 更透明（默认 0.5）
 
 操作：**拖动窗口**移动；**右键 → 退出**。
 第三行是「横风 × 系数 = 结果」：点输入框填系数，结果随识别结果实时变（横风未知时显示 —）。
-日志和诊断图放在程序旁边的「NSSR日志」文件夹里（exe / .app 同级）：
-nssr-overlay.log、nssr-fail-*.jpg。
+日志和诊断图放在程序旁边的「NSS日志」文件夹里（exe / .app 同级）：
+nss-overlay.log、nss-fail-*.jpg。
 
 依赖和命令行版一样（numpy / Pillow / obsws-python），另加 Tkinter（Python 自带）。
 """
@@ -76,12 +76,12 @@ def _program_dir() -> str:
 
 
 _ART_DIR: str | None = None
-LOG_DIR_NAME = "NSSR日志"      # 日志/诊断图放在程序旁边的这个文件夹（不再直接摊在 exe 那层）
+LOG_DIR_NAME = "NSS日志"      # 日志/诊断图放在程序旁边的这个文件夹（不再直接摊在 exe 那层）
 
 
 def _artifact_dir() -> str:
     """
-    存日志/诊断图的目录：**程序旁边新建的 NSSR日志 文件夹**（exe / .app 同级，
+    存日志/诊断图的目录：**程序旁边新建的 NSS日志 文件夹**（exe / .app 同级，
     这样 exe 那层不会被日志和截图弄乱）。
 
     建不出来或写不进去（Program Files、只读盘…）就逐级回退：
@@ -93,7 +93,7 @@ def _artifact_dir() -> str:
         for d in (os.path.join(base, LOG_DIR_NAME), base, os.path.expanduser("~")):
             try:
                 os.makedirs(d, exist_ok=True)
-                probe = os.path.join(d, ".nssr-write-test")
+                probe = os.path.join(d, ".nss-write-test")
                 with open(probe, "w") as fh:
                     fh.write("")
                 os.remove(probe)
@@ -107,7 +107,7 @@ def _artifact_dir() -> str:
 
 
 def _migrate_old_artifacts() -> None:
-    """旧版本把日志/截图直接摊在程序目录里 —— 搬家到 NSSR日志 文件夹（只挪不删）。"""
+    """旧版本把日志/截图直接摊在程序目录里 —— 搬家到 NSS日志 文件夹（只挪不删）。"""
     d, base = _artifact_dir(), _program_dir()
     if d == base:
         return
@@ -116,7 +116,7 @@ def _migrate_old_artifacts() -> None:
     except Exception:
         return
     for n in names:
-        if not (n.startswith("nssr-overlay.log") or n.startswith("nssr-fail-")):
+        if not (n.startswith("nss-overlay.log") or n.startswith("nss-fail-")):
             continue
         src, dst = os.path.join(base, n), os.path.join(d, n)
         try:
@@ -247,7 +247,7 @@ class Reader(threading.Thread):
         backoff = 3.0                             # 连不上时的重试间隔（失败就翻倍，最长 30 秒）
         _migrate_old_artifacts()                  # 旧版摊在 exe 那层的日志/截图先收进子文件夹
         self._log(f"启动：v{APP_VERSION} / {sys.platform} / Python {sys.version.split()[0]} / "
-                  f"{O.FPS:g} 次每秒 / 日志 {os.path.join(_artifact_dir(), 'nssr-overlay.log')}")
+                  f"{O.FPS:g} 次每秒 / 日志 {os.path.join(_artifact_dir(), 'nss-overlay.log')}")
         self._prune_dumps()                       # 旧诊断图超预算先清掉（含旧版本留下的 .png）
         while not self.stop.is_set():
             if src is None:                       # （重）连 OBS + 建识别器
@@ -462,7 +462,7 @@ class Reader(threading.Thread):
         Reader._DUMPS += 1
         try:
             d = _artifact_dir()
-            p = os.path.join(d, f"nssr-fail-{Reader._DUMPS}.jpg")
+            p = os.path.join(d, f"nss-fail-{Reader._DUMPS}.jpg")
             im = Image.fromarray(rgb)
             if im.width > DUMP_MAX_W:
                 im = im.resize((DUMP_MAX_W, max(1, int(im.height * DUMP_MAX_W / im.width))),
@@ -473,7 +473,7 @@ class Reader(threading.Thread):
                 x0, y0, x1, y1 = box
                 Image.fromarray(rgb[y0:y1, x0:x1]).resize(
                     ((x1 - x0) * 4, (y1 - y0) * 4), Image.NEAREST).save(
-                    os.path.join(d, f"nssr-fail-{Reader._DUMPS}-box.png"))
+                    os.path.join(d, f"nss-fail-{Reader._DUMPS}-box.png"))
             Reader._log(f"已存诊断图 {p}（数字框 {box}）")
         except Exception:
             pass
@@ -488,7 +488,7 @@ class Reader(threading.Thread):
         写到 LOG_ROLL 就滚动一次、只留上一轮（.log.1），所以日志最多 2×LOG_ROLL。
         """
         try:
-            path = os.path.join(_artifact_dir(), "nssr-overlay.log")
+            path = os.path.join(_artifact_dir(), "nss-overlay.log")
             if len(line) > LOG_LINE_MAX:              # 单行兜底：任何字段异常都不该写出一条巨行
                 line = line[:LOG_LINE_MAX] + f"…（原 {len(line)} 字符）"
             if os.path.exists(path) and os.path.getsize(path) > LOG_ROLL:
@@ -510,14 +510,14 @@ class Reader(threading.Thread):
         """
         诊断图总量超过 DUMP_BUDGET 就按时间删旧的。
 
-        只认**自己**存下来的那批（文件名前缀 `nssr-fail-`）：玩家丢在这个目录里的截图、
+        只认**自己**存下来的那批（文件名前缀 `nss-fail-`）：玩家丢在这个目录里的截图、
         别的程序放的文件一律不碰（实测过：放一张别人的 png 进去，清理完仍然在）。
 
         于是"日志 ≤1MB（512KB 当前 + 512KB 上一轮）+ 诊断图 ≤2MB"，总共 3MB 出头。
         """
         d = _artifact_dir()
         try:
-            names = [n for n in os.listdir(d) if n.startswith("nssr-fail-")]
+            names = [n for n in os.listdir(d) if n.startswith("nss-fail-")]
         except Exception:
             return
         items = []
@@ -640,7 +640,7 @@ class Overlay:
             w.bind("<Button-1>", self._press)
             w.bind("<B1-Motion>", self._drag)
         self.menu = tk.Menu(self.root, tearoff=0)
-        self.menu.add_command(label=f"NSSR风向识别 v{APP_VERSION}", state="disabled")
+        self.menu.add_command(label=f"NSS风向识别 v{APP_VERSION}", state="disabled")
         self.menu.add_separator()
         self.menu.add_command(label="放大", command=lambda: self._zoom(SCALE_STEP))
         self.menu.add_command(label="缩小", command=lambda: self._zoom(1.0 / SCALE_STEP))

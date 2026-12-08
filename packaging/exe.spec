@@ -10,7 +10,7 @@ PyInstaller 打包配置（Windows x64 单文件 exe）。用 packaging/build_ex
 """
 import os
 
-APP_NAME = "NSSR风向识别"
+APP_NAME = "NSS风向识别"
 
 ROOT = os.path.abspath(os.path.join(SPECPATH, os.pardir))     # 项目根目录
 ENTRY = os.path.join(ROOT, "overlay.py")                      # 入口：悬浮窗

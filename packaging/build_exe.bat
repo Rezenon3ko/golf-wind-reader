@@ -1,6 +1,6 @@
 @echo off
 rem ---------------------------------------------------------------------------
-rem  Build a standalone Windows exe (NSSR.exe) - players need no Python.
+rem  Build a standalone Windows exe (NSS.exe) - players need no Python.
 rem  Run by double-clicking, or:  packaging\build_exe.bat
 rem  Requires: 64-bit Python 3.10-3.12 for Windows (python.org installer).
 rem  Note: PyInstaller cannot cross-compile - the exe matches THIS machine's arch.

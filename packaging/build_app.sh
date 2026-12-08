@@ -1,5 +1,5 @@
 #!/bin/bash
-# 把悬浮窗打包成 macOS 应用「NSSR风向识别.app」——玩家不用装 Python，双击即用。
+# 把悬浮窗打包成 macOS 应用「NSS风向识别.app」——玩家不用装 Python，双击即用。
 #
 #   ./packaging/build_app.sh            # 打 arm64（Apple 芯片，用本机 Python 跑）
 #   ./packaging/build_app.sh --dmg      # 顺手再包一个 .dmg 方便分发
@@ -9,7 +9,7 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."                 # 回到项目根目录
-APP_NAME="NSSR风向识别"
+APP_NAME="NSS风向识别"
 VENV=".venv-build"
 MAKE_DMG=0
 [ "${1:-}" = "--dmg" ] && MAKE_DMG=1

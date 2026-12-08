@@ -333,9 +333,9 @@ class ObsSourcePickRegressionTests(unittest.TestCase):
     def test_game_capture_is_recognized(self):
         inputs = [
             {"name": "桌面音频", "kind": "wasapi_output_capture"},
-            {"name": "NSSR 游戏", "kind": "game_capture"},
+            {"name": "NSS 游戏", "kind": "game_capture"},
         ]
-        self.assertEqual(O.ObsWebSocketSource._pick_source(None, inputs), "NSSR 游戏")
+        self.assertEqual(O.ObsWebSocketSource._pick_source(None, inputs), "NSS 游戏")
 
     def test_video_capture_wins_over_unrelated_video_source(self):
         inputs = [

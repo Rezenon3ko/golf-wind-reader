@@ -34,13 +34,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="$GITHUB_REF_NAME"
-          title="NSSR风向识别 ${tag#v}"
+          title="NSS风向识别 ${tag#v}"
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release edit "$tag" --title "$title"
           else
             gh release create "$tag" --title "$title" --notes "Windows x64 便携版（单文件 exe）。"
           fi
-          gh release upload "$tag" "dist/NSSR风向识别.exe" --clobber
+          gh release upload "$tag" "dist/NSS风向识别.exe" --clobber
 
       # 普通分支推送仍保留 Actions 产物，方便快速下载
       - name: 上传 Actions 产物
@@ -49,7 +49,7 @@ jobs:
         continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
-          name: NSSR风向识别-exe
-          path: dist/NSSR风向识别.exe
+          name: NSS风向识别-exe
+          path: dist/NSS风向识别.exe
           if-no-files-found: error
           retention-days: 1
