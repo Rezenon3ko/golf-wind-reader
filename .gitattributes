@@ -1,0 +1,2 @@
+# Windows 批处理保留仓库中的 CRLF 行尾。
+packaging/*.bat -text whitespace=cr-at-eol

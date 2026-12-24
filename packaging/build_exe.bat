@@ -1,6 +1,6 @@
 @echo off
 rem ---------------------------------------------------------------------------
-rem  Build a standalone Windows exe (NSS.exe) - players need no Python.
+rem  Build a standalone Windows exe - players need no Python.
 rem  Run by double-clicking, or:  packaging\build_exe.bat
 rem  Requires: 64-bit Python 3.10-3.12 for Windows (python.org installer).
 rem  Note: PyInstaller cannot cross-compile - the exe matches THIS machine's arch.
@@ -36,8 +36,7 @@ if errorlevel 1 (
 rem ---- 2. build venv + deps ------------------------------------------------
 echo [2/4] Preparing %VENV% ...
 if not exist "%VENV%\Scripts\python.exe" %PY% -m venv "%VENV%"
-"%VENV%\Scripts\python.exe" -m pip install --quiet --upgrade pip
-"%VENV%\Scripts\python.exe" -m pip install --quiet pyinstaller numpy Pillow obsws-python
+"%VENV%\Scripts\python.exe" -m pip install --quiet --disable-pip-version-check -r packaging\requirements.txt
 if errorlevel 1 (
     echo [X] pip install failed. Check network / proxy, then run again.
     pause
@@ -46,10 +45,9 @@ if errorlevel 1 (
 
 rem ---- 3. pyinstaller ------------------------------------------------------
 echo [3/4] Building exe ...
-if exist build rmdir /s /q build
-if exist dist rmdir /s /q dist
 set "PYINSTALLER_CONFIG_DIR=%CD%\build\pyi-cache"
-"%VENV%\Scripts\pyinstaller.exe" --noconfirm --clean packaging\exe.spec
+if not defined NSS_DIST_DIR set "NSS_DIST_DIR=dist"
+"%VENV%\Scripts\python.exe" -m PyInstaller --noconfirm --clean --distpath "%NSS_DIST_DIR%" packaging\exe.spec
 if errorlevel 1 (
     echo [X] PyInstaller failed - send me the messages above.
     pause
@@ -59,14 +57,14 @@ if errorlevel 1 (
 rem ---- 4. done --------------------------------------------------------------
 echo [4/4] Done.
 echo.
-set "EXE="
-for %%f in ("dist\*.exe") do set "EXE=%%~ff"
-if not defined EXE (
-    echo [X] No exe found in dist\
+if not defined NSS_APP_NAME set "NSS_APP_NAME=NSS风向识别"
+set "EXE=%NSS_DIST_DIR%\%NSS_APP_NAME%.exe"
+if not exist "%EXE%" (
+    echo [X] Missing "%EXE%"
     pause
     exit /b 1
 )
-echo    Output: %EXE%
+echo    Output: "%EXE%"
 echo    First run may take a few seconds (single-file exe unpacks itself).
 echo    The app talks to OBS on this machine - OBS + WebSocket must be running.
 echo.

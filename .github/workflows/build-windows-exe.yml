@@ -21,10 +21,22 @@ jobs:
           architecture: "x64"
 
       - name: 安装依赖
-        run: pip install --upgrade pip pyinstaller numpy Pillow obsws-python
+        run: python -m pip install -r packaging/requirements.txt
+
+      - name: 在 Windows 上回归识别逻辑
+        run: python -OO -m unittest discover -s tests
 
       - name: 打包
-        run: pyinstaller --noconfirm --clean packaging/exe.spec
+        run: python -m PyInstaller --noconfirm --clean packaging/exe.spec
+
+      - name: 检查文件版本并运行成品，验证 OBS 取帧、识别和截图
+        run: |
+          $exe = Get-Item 'dist/NSS风向识别.exe'
+          $version = python -c "from version import __version__; print(__version__)"
+          if ($exe.VersionInfo.ProductVersion -ne $version) { throw "exe 版本号不一致" }
+          python -m pip install "websockets>=14,<16"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tests/smoke_bundle.py $exe.FullName
 
       # 版本 tag 走 Release 附件，不占 Actions 产物配额
       - name: 发布到 Release

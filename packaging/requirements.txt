@@ -1,0 +1,5 @@
+# macOS 和 Windows 共用，PyInstaller 仅用于构建。
+pyinstaller>=6.14,<7
+numpy>=2,<3
+Pillow>=11,<14
+obsws-python>=1.8,<2

@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import ctypes
+import os
+import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -10,6 +14,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 import obs_live_wind_reader as O
+import overlay
 import wind_reader as W
 from overlay import Overlay
 
@@ -21,14 +26,14 @@ def _recognizer_state() -> O.Recognizer:
     r.locked = None
     r.votes = {}
     r.vote_span = {}
-    r.vote_band_ok = {}
+    r.candidates = {}
+    r.zero_run = 0
     r.measure_t0 = None
     r.dial_t = None
     r.choice_options = None
     r.choice_hint = ""
     r.ask_since = None
     r.choice_all = False
-    r.band_asked = False
     r.break_run = 0
     r.value_run = 0
     r.value_seen = None
@@ -49,13 +54,13 @@ class RecognizerRegressionTests(unittest.TestCase):
         now = time.time()
         r.votes = {7: [2, 2.0], 8: [2, 2.0]}
         r.vote_span = {7: [now - 2, now], 8: [now - 2, now]}
-        r.vote_band_ok = {7: 2, 8: 2}
+        r.candidates = {k: v.copy() for k, v in r.votes.items()}
         r.measure_t0 = now - O.WIND_MEASURE_S - 1
         band = (50.0, 68.0, 0.70, 0.68)
 
         def frame(speed):
             return SimpleNamespace(
-                speed=float(speed), speed_range=None,
+                speed=float(speed), speed_range=None, read_mode="strict", band_source="strict",
                 ocr={"conf": 1.0}, arrow_band=band)
 
         r._update_lock(frame(7))
@@ -67,10 +72,10 @@ class RecognizerRegressionTests(unittest.TestCase):
         now = time.time()
         r.votes = {7: [2, 0.90]}
         r.vote_span = {7: [now - 2, now]}
-        r.vote_band_ok = {7: 2}
+        r.candidates = {k: v.copy() for k, v in r.votes.items()}
         r.measure_t0 = now - O.WIND_MEASURE_S - 1
         frame = SimpleNamespace(
-            speed=7.0, speed_range=None,
+            speed=7.0, speed_range=None, read_mode="strict", band_source="strict",
             ocr={"conf": 0.45}, arrow_band=(50.0, 68.0, 0.70, 0.68))
 
         r._update_lock(frame)
@@ -90,7 +95,7 @@ class RecognizerRegressionTests(unittest.TestCase):
         r.ocr = W.OcrState()
         r.votes = {7: [2, 2.0]}
         r.vote_span = {7: [time.time() - 1, time.time()]}
-        r.vote_band_ok = {7: 2}
+        r.candidates = {k: v.copy() for k, v in r.votes.items()}
         r.measure_t0 = time.time() - 1
         before = r.dial_t
 
@@ -296,6 +301,7 @@ class OcrTopologyRegressionTests(unittest.TestCase):
         self.assertTrue(result.ok)
         self.assertTrue(result.no_wind)
         self.assertEqual(result.speed, 0.0)
+        self.assertEqual(result.read_mode, "strict")
 
     def test_missing_upper_hole_never_locks_8_as_6(self):
         glyph = self._template("8")
@@ -320,6 +326,57 @@ class OcrTopologyRegressionTests(unittest.TestCase):
             str(Path(__file__).resolve().parents[1] / "glyph_bank.npz"),
             state=state)
         return state
+
+
+class MaskRegressionTests(unittest.TestCase):
+    def test_diagonal_bridge_and_empty_row_preserve_pixel_order(self):
+        mask = np.array([[1, 0, 1], [0, 1, 0], [0, 0, 0], [1, 1, 1]], dtype=bool)
+        first, last = W.label_components(mask, keep_pixels=True)
+        np.testing.assert_array_equal(first.pixels, [[0, 0], [2, 0], [1, 1]])
+        np.testing.assert_array_equal(last.pixels, [[0, 3], [1, 3], [2, 3]])
+        self.assertEqual((first.area, first.cx, first.cy), (3, 1, 1/3))
+        self.assertEqual(W.label_components(mask, min_area=4), [])
+
+    def test_opening_at_edge_and_thin_stroke(self):
+        mask = np.zeros((5, 8), dtype=bool)
+        mask[:3, :3] = True
+        expected = mask.copy()
+        mask[1, 3:] = True
+        np.testing.assert_array_equal(W._open_mask(mask), expected)
+        self.assertFalse(W._open_mask(mask[:2]).any())
+
+
+class WindowsRuntimeTests(unittest.TestCase):
+    def test_obs_roaming_config_and_override(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(sys, "platform", "win32"):
+            base = Path(tmp) / "中文 用户" / "AppData" / "Roaming"
+            cfg = base / "obs-studio/plugin_config/obs-websocket/config.json"
+            cfg.parent.mkdir(parents=True)
+            cfg.write_text('{"server_port":4567,"server_password":"Zml4dHVyZQ=="}', encoding="utf-8")
+            with mock.patch.dict(os.environ, APPDATA=str(base), NSS_OBS_PORT="", NSS_OBS_PASSWORD=""):
+                values = O._obs_ws_defaults()
+                self.assertEqual(values["from"], str(cfg))
+                self.assertEqual((values["port"], values["password"]), (4567, "fixture"))
+                os.environ.update(NSS_OBS_PORT="8765", NSS_OBS_PASSWORD="override")
+                values = O._obs_ws_defaults()
+                self.assertEqual((values["port"], values["password"]), (8765, "override"))
+
+    def test_onefile_logs_next_to_executable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "NSS风向识别.exe"
+            with mock.patch.object(sys, "frozen", True, create=True), \
+                    mock.patch.object(sys, "executable", str(exe)):
+                self.assertEqual(Path(overlay._artifact_dir.__wrapped__()), exe.parent / "NSS日志")
+
+    def test_window_refresh_targets_each_root_once(self):
+        api = mock.Mock()
+        api.WindowFromPoint.return_value = 42
+        api.GetAncestor.return_value = 64
+        with mock.patch.object(sys, "platform", "win32"), \
+                mock.patch.object(ctypes, "windll", SimpleNamespace(user32=api), create=True):
+            Overlay._erase([(4, 5, 80, 50), (-100, 0, 60, 60), (10, 0, 0, 1)])
+        self.assertEqual(api.WindowFromPoint.call_count, 10)
+        api.InvalidateRect.assert_called_once_with(64, None, True)
 
 
 class ObsSourcePickRegressionTests(unittest.TestCase):
