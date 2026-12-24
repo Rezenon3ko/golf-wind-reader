@@ -1,5 +1,6 @@
 """对真实 .app / .exe 做本地回归。模拟 OBS 只在测试端使用 websockets。"""
 import base64
+from contextlib import contextmanager
 import hashlib
 import io
 import json
@@ -129,14 +130,32 @@ def run(bundle, home, port, reader, angle):
         proc.wait(timeout=10)
 
 
+@contextmanager
+def test_directory():
+    home = Path(tempfile.mkdtemp(prefix="NSS 测试 "))
+    try:
+        yield home
+    finally:
+        # taskkill 返回后，单文件子进程的 exe 和解压目录可能还在释放。
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                shutil.rmtree(home)
+                break
+            except OSError as exc:
+                if getattr(exc, "winerror", None) not in (5, 32, 145) or time.monotonic() >= deadline:
+                    raise
+                time.sleep(.2)
+
+
 if __name__ == "__main__":
     with serve(mock_obs, "127.0.0.1", 0, compression=None) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
             for reader, angle in (("shadow", "shadow"), ("hybrid", "axis"), ("legacy", "legacy")):
-                with tempfile.TemporaryDirectory(prefix="NSS 测试 ") as tmp:
-                    run(Path(sys.argv[1]).resolve(), Path(tmp), server.socket.getsockname()[1],
+                with test_directory() as home:
+                    run(Path(sys.argv[1]).resolve(), home, server.socket.getsockname()[1],
                         reader, angle)
         finally:
             server.shutdown()

@@ -30,6 +30,8 @@ jobs:
         run: python -m PyInstaller --noconfirm --clean packaging/exe.spec
 
       - name: 检查文件版本并运行成品，验证 OBS 取帧、识别和截图
+        env:
+          PYTHONUTF8: "1"
         run: |
           $exe = Get-Item 'dist/NSS风向识别.exe'
           $version = python -c "from version import __version__; print(__version__)"
