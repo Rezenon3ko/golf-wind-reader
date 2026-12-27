@@ -18,6 +18,16 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+try:
+    from pybase64 import b64decode as _decode_screenshot
+except ImportError:
+    _decode_screenshot = base64.b64decode
+
+try:
+    import simplejpeg
+except ImportError:
+    simplejpeg = None  # 旧源码环境可继续用 Pillow 取帧。
+
 import wind_reader as W
 import speed_labels as L
 
@@ -39,12 +49,26 @@ def _setting(name, default, low, high):
     except ValueError:
         return default
 
-FPS = _setting("NSS_FPS", 4.0, 1., 6.)
+FPS = _setting("NSS_FPS", 10.0, 1., 10.)
 QUALITY_ENV = "NSS_JPG_QUALITY"
 QUALITY = _setting(QUALITY_ENV, 90, 50, 100)
 
 def _frames(seconds):
     return max(1, round(seconds * FPS))
+
+class FrameClock:
+    """按单调时钟定时。前一帧处理结束后才请求下一帧，卡顿后不补发。"""
+
+    def __init__(self, fps=FPS):
+        self.period = 1. / fps
+        self.deadline = None
+
+    def delay(self, now):
+        if self.deadline is None or now - self.deadline > self.period / 4:
+            self.deadline = now
+        delay = max(0., self.deadline - now)
+        self.deadline += self.period
+        return delay
 
 OBS_HOST = "127.0.0.1"
 REQ_TIMEOUT = 3
@@ -72,7 +96,10 @@ def _glyph_bank_path() -> str:
 
 GLYPH_BANK = _glyph_bank_path()
 RELOCATE_S, RECONNECT_FAILS = 1.5, 3
-RELOCATE_BAD = _frames(3.0)
+CONFIRM_SECONDS = 3.
+CONFIRM_FRAMES = _frames(CONFIRM_SECONDS)
+RELOCATE_BAD = LOCK_VALUE_RUN = LOCK_BREAK_RUN = CONFIRM_FRAMES
+BASELINE_FPS = 6.
 HYST = 0.05
 WIND_MEASURE_S = 3.0
 LOCK_MIN_VOTES = max(2, _frames(0.5))
@@ -80,17 +107,55 @@ LOCK_EARLY_VOTES, LOCK_EARLY_SPAN_S = 4, .6
 LOCK_EARLY_CONF, LOCK_EARLY_RATIO = .82, .80
 MEASURE_GAP_S = 2.5
 WIND_UNLOCK_S = 30.0
-LOCK_BREAK_RUN = _frames(3.0)
 CHOICE_CONF, CHOICE_RATIO = .80, .65
 CHOICE_MAX, CHOICE_TIMEOUT_S = 5, 5.
-LOCK_VALUE_RUN = _frames(3.0)
 LOCK_VALUE_CONF = 0.82
 FLIP_CONF = 0.6
 FLIP_RUN = _frames(1.5)
 SMOOTH_A = 1.0 - (1.0 - 0.25) ** (2.0 / FPS)
-SMOOTH_JUMP = 5.0 * (2.0 / FPS)
-TURN_RUN = _frames(1.0)
-SMOOTH_STEP = 0.7
+# 低置信度的单帧角度噪声不会因提频而变小，保留原来 6 Hz 时的判跳下限。
+SMOOTH_JUMP = 10.0 / min(FPS, BASELINE_FPS)
+TURN_RUN = max(2, _frames(1.0))
+FINE_RANGE = .7       # 这个范围内用两种测角的相对变化区分微调和抖动
+FINE_NOISE = .065     # 小于显示的 0.1° 步长，过滤静止时的压缩噪声
+FINE_AGREEMENT = .22
+TRACK_MAX_STEP = 45.
+TRACK_MAX_GAP = 2.
+
+def _sustained(count, start, now):
+    """正常帧率下确认 3 秒。OBS 慢帧时，至少保留原 6 Hz 所需的连续证据。"""
+    # 从第一帧到第 18 帧是 17 个间隔。停顿本身不能替代连续读数。
+    return count >= CONFIRM_FRAMES or (
+        count >= CONFIRM_SECONDS * BASELINE_FPS
+        and now - start >= CONFIRM_SECONDS - 1. / BASELINE_FPS)
+
+def check_runtime() -> None:
+    """实际运行 JPEG 解码和备用定位，避免成品遗漏二进制模块或延迟导入。"""
+    if simplejpeg is None and getattr(sys, "frozen", False):
+        raise RuntimeError("未打包 JPEG 快速解码器")
+    sample = io.BytesIO()
+    Image.fromarray(np.arange(12*16*3, dtype=np.uint8).reshape(12, 16, 3)).save(sample, "JPEG")
+    encoded = base64.b64encode(sample.getvalue())
+    if _decode_screenshot(memoryview(encoded)) != sample.getvalue():
+        raise RuntimeError("截图 Base64 解码自检失败")
+    decoder = _FrameDecoder()
+    actual = decoder.decode(sample.getvalue())
+    with Image.open(sample) as image:
+        if not np.array_equal(actual, np.asarray(image)):
+            raise RuntimeError("JPEG 解码结果与原版不一致")
+    if simplejpeg is not None and not np.shares_memory(actual, decoder.pixels):
+        raise RuntimeError("JPEG 解码缓冲区自检失败")
+    t = np.linspace(0., 2*np.pi, 60, endpoint=False)
+    points = np.column_stack((80 + 60*np.cos(t), 80 + 48*np.sin(t)))
+    fit = W._fit_disc_ransac(points, tol=1.5, iters=12)
+    if fit is None or abs(fit["k"] - .8) > .01:
+        raise RuntimeError("备用风盘定位自检失败")
+    state = W.OcrState()
+    W.load_glyph_bank(GLYPH_BANK, state=state)
+    if W.glyph_bank_digits(state) != "0123456789":
+        raise RuntimeError("字形库自检失败")
+    if L.load(Path(GLYPH_BANK).with_name("speed_labels.npz")) is None:
+        raise RuntimeError("整值库自检失败")
 
 def _obs_ws_config_paths() -> list[str]:
     home = Path.home()
@@ -140,17 +205,49 @@ def _allow_local_direct() -> None:
         hosts = dict.fromkeys([*cur, "127.0.0.1", "localhost", "::1"])
         os.environ[key] = ",".join(filter(None, hosts))
 
+def _use_native_utf8(ws) -> None:
+    # obsws-python 通过 WebSocket.recv() 读取文本，组帧后必经 bytes.decode("utf-8")。
+    # 仅省去本连接在 decode 前重复的逐字节 Python 扫描。关闭帧校验保持原样。
+    frames = getattr(ws, "cont_frame", None)
+    if hasattr(frames, "skip_utf8_validation"):
+        frames.skip_utf8_validation = True
+
 def _connect_client(host: str, port: int, password: str):
     import obsws_python as obs
     class _Client(obs.ReqClient):
         def __init__(self, **kw):
             try:
                 super().__init__(**kw)
+                _use_native_utf8(self.base_client.ws)
             except Exception:
                 with suppress(Exception):
                     self.base_client.ws.close()
                 raise
     return _Client(host=host, port=port, password=password, timeout=REQ_TIMEOUT)
+
+class _FrameDecoder:
+    """每个取帧线程独立持有一块 RGB 缓冲区，结果只在下一次 decode 前有效。"""
+
+    def __init__(self):
+        self.pixels = None
+
+    def decode(self, data):
+        with Image.open(io.BytesIO(data)) as im:
+            # 先通过 Pillow 的尺寸检查。非标准截图沿用原路径。
+            if (simplejpeg is not None and im.format == "JPEG" and im.mode == "RGB"
+                    and im.width * im.height <= WIDTH * HEIGHT):
+                shape = im.height, im.width, 3
+                if self.pixels is None or self.pixels.shape != shape:
+                    self.pixels = np.empty(shape, dtype=np.uint8)
+                try:
+                    # 禁用有损的快速逆变换和色度上采样，保持与 Pillow 的原像素一致。
+                    return simplejpeg.decode_jpeg(data, colorspace="RGB", fastdct=False,
+                                                  fastupsample=False, buffer=self.pixels)
+                except ValueError:
+                    # 个别可恢复的非标准 JPEG 交给原解码器判断。
+                    pass
+            return np.asarray(im if im.mode == "RGB" else im.convert("RGB"))
+
 
 class ObsWebSocketSource:
     name = "obs"
@@ -163,6 +260,7 @@ class ObsWebSocketSource:
         self.width, self.height, self.fmt, self.quality = width, height, fmt, quality
         self.last_error = self.note = ""
         self.last_timing = (0., 0.)
+        self._decoder = _FrameDecoder()
         self.cli = None
         self._connect()
 
@@ -244,24 +342,37 @@ class ObsWebSocketSource:
         except Exception:
             return []
 
-    def read(self):
+    def read(self, *, reuse=False):
+        """默认返回独立帧。同步识别可选择复用，须在下一次 read 前用完该帧。"""
         t0 = time.time()
         try:
-            r = self.cli.get_source_screenshot(
-                self.source, self.fmt, self.width, self.height, self.quality)
+            if hasattr(self.cli, "send"):
+                # SDK 默认每帧创建一个含截图的动态类，类的循环引用会积压大块 Base64。
+                # raw 保留 SDK 对 OBS 请求和错误码的处理，响应字典用完即可释放。
+                reply = self.cli.send("GetSourceScreenshot", {
+                    "sourceName": self.source, "imageFormat": self.fmt,
+                    "imageWidth": self.width, "imageHeight": self.height,
+                    "imageCompressionQuality": self.quality,
+                }, raw=True)
+            else:
+                # 兼容只提供截图接口的旧客户端。
+                response = self.cli.get_source_screenshot(
+                    self.source, self.fmt, self.width, self.height, self.quality)
+                reply = {"imageData": response.image_data}
         except Exception as exc:
             self._fail(f"{exc}")
             return None
         t_req = time.time() - t0
         try:
-            data = getattr(r, "image_data", "") or ""
+            data = reply.get("imageData", "")
             if not isinstance(data, str):
                 raise TypeError(f"image_data 类型异常：{type(data).__name__}")
-            if data.startswith("data:"):
-                data = data.split(",", 1)[-1]
             t1 = time.time()
-            with Image.open(io.BytesIO(base64.b64decode(data))) as im:
-                arr = np.asarray(im.convert("RGB"))
+            start = data.index(",") + 1 if data.startswith("data:") else 0
+            encoded = memoryview(data.encode("ascii"))[start:]
+            del reply, data
+            decoder = self._decoder if reuse else _FrameDecoder()
+            arr = decoder.decode(_decode_screenshot(encoded))
         except Exception:
             self._fail("画面解码失败（JPEG 数据异常）")
             return None
@@ -321,8 +432,8 @@ class Recognizer:
         print(f"[字形] 已载入模板库 {GLYPH_BANK}（{n} 个模板，数字 "
               f"{W.glyph_bank_digits(state=self.ocr)}）")
 
-    def locate(self, rgb) -> bool:
-        dials = W.find_dials(rgb, verbose=self.args.verbose, side=self.side)
+    def locate(self, rgb, *, prior_only=False) -> bool:
+        dials = W.find_dials(rgb, verbose=self.args.verbose, side=self.side, prior_only=prior_only)
         if not dials:
             return False
         d = dials[0]
@@ -340,8 +451,13 @@ class Recognizer:
 
     def _reset_angle_state(self):
         self.last_theta = self.ema = self.shown = None
-        self.flip_run = self.turn_run = 0
+        self._clear_turn()
         self.last_dir = {}
+
+    def _clear_turn(self):
+        self.pending_turn = None
+        self.fine_candidate = self.other_anchor = None
+        self.flip_run = self.turn_run = 0
 
     def _break_streaks(self):
         self.zero_run = self.break_run = self.value_run = 0
@@ -372,11 +488,13 @@ class Recognizer:
         self.lock_mismatch = ""
         if band is not None and band != locked:
             self.value_run, self.value_seen = 0, None
+            if not self.break_run:
+                self.break_since = now
             self.break_run += 1
             self.lock_mismatch = (f"锁定 {self.locked:g} m/s（{W.band_name(locked)}档），"
                                   f"但这一拍的箭头是 {W.band_name(band)}档"
                                   f"（数字读出 {fr.speed if fr.speed is not None else '—'}）")
-            if self.break_run >= LOCK_BREAK_RUN:
+            if _sustained(self.break_run, self.break_since, now):
                 self.lock_event = (f"独立读数连续 {self.break_run} 拍落在另一档"
                                    f"（锁定 {self.locked:g} → 现在箭头是 {W.band_name(band)}档）"
                                    f"⇒ 判定换洞，解锁重测")
@@ -387,10 +505,11 @@ class Recognizer:
         if not eligible or abs(fr.speed - self.locked) <= 1e-9 or conf < LOCK_VALUE_CONF:
             self.value_run, self.value_seen = 0, None
             return
-        self.value_run = self.value_run + 1 if value == self.value_seen else 1
-        self.value_seen = value
+        if value != self.value_seen:
+            self.value_run, self.value_seen, self.value_since = 0, value, now
+        self.value_run += 1
         self.lock_mismatch = f"锁定 {self.locked:g} m/s，但连续 {self.value_run} 拍独立读到 {value} m/s（同档）"
-        if self.value_run >= LOCK_VALUE_RUN and self.choice_options is None:
+        if _sustained(self.value_run, self.value_since, now) and self.choice_options is None:
             self.choice_options = [[int(self.locked), 0., 0], [value, 0., 0]]
             self.ask_since = now
             self.choice_hint = f"锁定 {self.locked:g}，读数一直 {value} —— 选哪个？"
@@ -466,6 +585,7 @@ class Recognizer:
     def _wind_gone(self):
         now = time.time()
         self._break_streaks()
+        self._clear_turn()
         if self.dial_t is None:
             self.dial_t = now
             return
@@ -529,10 +649,13 @@ class Recognizer:
 
     def _miss(self, reason=""):
         if reason:
+            now = time.time()
+            if not self.bad:
+                self.bad_since = now
             self.bad += 1
-            if self.bad >= RELOCATE_BAD:
+            if _sustained(self.bad, self.bad_since, now):
                 self.dial, self.side, self.bad = None, None, 0
-                self.ema = self.shown = None
+                self._reset_angle_state()
                 if self.args.verbose:
                     print(f"\n[定位] {reason} → 丢弃缓存，重新定位")
         self._wind_gone()
@@ -542,10 +665,11 @@ class Recognizer:
         self.lock_event = self.lock_mismatch = ""
         if self.dial is None or self.shape != rgb.shape[:2]:
             now = time.time()
-            if now - self.last_locate_t < RELOCATE_S:
-                return self._miss()
-            self.last_locate_t = now
-            if not self.locate(rgb):
+            # 只限制整帧搜索的频率。风盘重新出现时，两个角落每帧都可验证。
+            prior_only = now - self.last_locate_t < RELOCATE_S
+            if not prior_only:
+                self.last_locate_t = now
+            if not self.locate(rgb, prior_only=prior_only):
                 return self._miss()
             if self.mode == "hybrid":
                 label = L.inspect(rgb, self.dial, self.labels)
@@ -566,6 +690,7 @@ class Recognizer:
         self.no_wind = fr.no_wind
         if fr.no_wind:
             self.value_run, self.value_seen, self.break_run = 0, None, 0
+            self._clear_turn()
             self.zero_run += 1
             if self.zero_run == 2:
                 if self.locked is not None:
@@ -583,45 +708,112 @@ class Recognizer:
             fr.speed = float(self.choice_options[0][0])
             fr.speed_note, fr.speed_range = "?", None
         theta = self._flip_guard(fr.theta, fr.arrow.conf if fr.arrow else 1.0)
-        theta = self._steady_theta(theta)
+        trusted = self._angle_confirmed(fr)
+        other = None
+        if trusted:
+            c = fr.arrow.comparison
+            other = c.legacy if c.used == "axis" else c.axis
+        theta = self._steady_theta(theta, trusted=trusted, other=other)
         wind = W.wind_metrics(fr.speed, theta)
-        self._hold_dir(wind)
+        self._hold_dir(wind, trusted=trusted)
         return dict(raw, ok=True, speed=fr.speed, phi=fr.phi, k=fr.k, theta=theta, wind=wind,
                     arrow=fr.arrow, arrow_band=fr.arrow_band, cands=fr.cands,
                     speed_note=fr.speed_note, speed_range=fr.speed_range,
                     lock_mismatch=self.lock_mismatch, need_choice=bool(self.choice_options),
                     choice_options=self.choice_options or [], choice_hint=self.choice_hint)
 
-    def _steady_theta(self, theta: float) -> float:
-        if self.ema is None:
-            self.ema = self.shown = theta
-            return theta
-        delta = (theta - self.ema + 180.) % 360. - 180.
-        jump = abs(delta) > SMOOTH_JUMP
-        self.turn_run = self.turn_run + 1 if jump else 0
-        if self.turn_run >= TURN_RUN:
-            self.ema = self.shown = theta
-            return theta
-        if jump:
-            return self.shown
-        self.ema = (self.ema + SMOOTH_A * delta) % 360.
-        if W._ang_gap(self.ema, self.shown) > SMOOTH_STEP:
-            self.shown = self.ema
-        return self.shown
+    @staticmethod
+    def _angle_confirmed(fr: W.FrameReading) -> bool:
+        arrow = fr.arrow
+        if not arrow or arrow.relaxed or fr.band_source != "strict" or arrow.conf < .85:
+            return False
+        c = arrow.comparison
+        return bool(c and c.weighted and not c.reason and c.axis_conf >= .8
+                    and c.gap is not None and c.gap <= TRACK_MAX_GAP)
 
-    def _hold_dir(self, wind: dict):
+    def _fine_theta(self, step, other, candidate, trusted):
+        # 尖尾法和主轴法可能存在固定偏差，只比较各自相对上次显示时的变化。
+        if other is not None and self.other_anchor is not None:
+            second = W.signed_angle(other - self.other_anchor)
+            if (step * second > 0 and abs(step) >= .02 and abs(second) >= .04
+                    and abs(step - second) <= FINE_AGREEMENT):
+                change = (step + second) * .5
+                if abs(change) >= FINE_NOISE:
+                    return (self.shown + change) % 360.
+        # 只有单路支持时复核两帧。接近噪声或置信度低时多看一帧。
+        # 比较基准始终是已显示角度，慢转不会逐帧被吞掉。
+        if abs(step) >= FINE_NOISE:
+            last, count = candidate or (0., 0)
+            count = count + 1 if last * step > 0 and abs(last - step) <= FINE_RANGE/2 else 1
+            if count >= (3 if not trusted or abs(step) < .14 else 2):
+                return (self.shown + (last + step) * .5) % 360.
+            self.fine_candidate = step, count
+        return None
+
+    def _steady_theta(self, theta: float, *, trusted=False, other=None) -> float:
+        """清晰的转向直接跟随实测角度。可疑大跳需复核，静止时仍平滑。"""
+        if self.ema is None:
+            self.other_anchor = other
+            self.ema = self.shown = theta
+            return theta
+
+        previous, self.pending_turn = self.pending_turn, None
+        candidate, self.fine_candidate = self.fine_candidate, None
+        delta = W.signed_angle(theta - self.ema)
+        step = W.signed_angle(theta - self.shown)
+        if not trusted:
+            self.other_anchor = None
+        if abs(step) <= FINE_RANGE:
+            self.turn_run = 0
+            self.ema = self.shown
+            theta = self._fine_theta(step, other, candidate, trusted)
+            if theta is None:
+                return self.shown
+        elif trusted:
+            self.turn_run = 0
+            if abs(step) > TRACK_MAX_STEP:
+                self.pending_turn = theta
+                self.other_anchor = None
+                if previous is None:
+                    return self.shown
+                first = W.signed_angle(previous - self.shown)
+                second = W.signed_angle(theta - previous)
+                # 突然转到新位置后停下，或连续两帧同向快速旋转。
+                if abs(second) > TRACK_MAX_STEP and abs(second-first) > .35*abs(first):
+                    return self.shown
+                self.pending_turn = None
+        elif abs(delta) > SMOOTH_JUMP:
+            # 颜色或轮廓不可靠时保留原来的连续确认规则。
+            self.turn_run += 1
+            if self.turn_run < TURN_RUN:
+                return self.shown
+        else:
+            self.turn_run = 0
+            self.ema = (self.ema + SMOOTH_A * delta) % 360.
+            # 较大的低置信度读数仍需平滑，避免单帧毛刺推动显示。
+            if W._ang_gap(self.ema, self.shown) >= .2:
+                self.shown = self.ema
+            return self.shown
+
+        self.other_anchor = other
+        self.ema = self.shown = theta
+        return theta
+
+    def _hold_dir(self, wind: dict, *, trusted=False):
         for key in ("lateral", "longitudinal"):
             val = wind.get(key + "_abs")
             if val is None:
                 continue
             direction = key + "_dir"
-            if val < HYST and direction in self.last_dir:
+            # 可靠微调经过零点后，非零分量的箭头必须跟随实际符号。
+            if val < HYST and not trusted and direction in self.last_dir:
                 wind[direction] = self.last_dir[direction]
             self.last_dir[direction] = wind[direction]
             wind[key + "_text"] = f"{val:.2f} m/s {wind[direction]}"
 
     def _flip_guard(self, theta: float, conf: float) -> float:
-        prev = self.last_theta
+        # 未通过确认的异常帧不能作为下一帧判断尖尾的基准。
+        prev = self.shown if self.shown is not None else self.last_theta
         if prev is not None and conf < FLIP_CONF and W._ang_gap(theta, prev) > 120:
             self.flip_run += 1
             if self.flip_run < FLIP_RUN:
@@ -733,19 +925,16 @@ def main(argv=None) -> int:
         st = rec.recognize(rgb)
         print_test_report(st, rgb)
         return 0 if st.get("ok") else 3
-    min_dt = 1.0 / FPS
+    clock = FrameClock()
     print(f"[识别] 按 {FPS:g} 次/秒  （Ctrl-C 退出）")
     frames = ok_frames = 0
-    t_start = last_print = last_rec = time.time()
+    t_start = last_print = time.monotonic()
     try:
         while True:
-            now = time.time()
-            wait = last_rec + min_dt - now
+            wait = clock.delay(time.monotonic())
             if wait > 0:
-                time.sleep(min(wait, .02))
-                continue
-            last_rec = now
-            rgb = src.read()
+                time.sleep(wait)
+            rgb = src.read(reuse=True)
             if rgb is None:
                 rec._wind_gone()
                 if src.dead:
@@ -765,6 +954,7 @@ def main(argv=None) -> int:
             if args.verbose:
                 print(f"\n[帧{frames}] 耗时={st.get('latency_ms', 0):.0f}ms")
             ok_frames += bool(st.get("ok"))
+            now = time.monotonic()
             if now - last_print >= 0.2:
                 last_print = now
                 fps = frames / max(now - t_start, 1e-6)
@@ -773,7 +963,7 @@ def main(argv=None) -> int:
         print()
     finally:
         src.close()
-        dt = max(time.time() - t_start, 1e-6)
+        dt = max(time.monotonic() - t_start, 1e-6)
         print(f"\n[汇总] 取帧 {frames} 帧 / 识别 {frames} 次（成功 {ok_frames} 次）/ "
               f"平均 {frames / dt:.1f} 次每秒 / 用时 {dt:.1f}s")
         sys.stdout.flush()

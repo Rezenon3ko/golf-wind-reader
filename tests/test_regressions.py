@@ -168,8 +168,8 @@ class GeometryRegressionTests(unittest.TestCase):
                 mock.patch.object(W, "label_components", return_value=[ring]), \
                 mock.patch.object(W, "fit_circle_ls", return_value=(cx, cy, 115)), \
                 mock.patch.object(W, "_ring_coverage", return_value=1.0), \
-                mock.patch.object(W, "_grass_mask", return_value=np.ones(
-                    (1080, 1920), dtype=bool)), \
+                mock.patch.object(W, "_grass_mask", side_effect=lambda region, *args: np.ones(
+                    region.shape[:2], dtype=bool)), \
                 mock.patch.object(W, "_fit_disc_local", return_value=None), \
                 mock.patch.object(W, "gauge_verified", side_effect=verify), \
                 mock.patch.object(W, "_find_dial_by_arrow_color",

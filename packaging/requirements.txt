@@ -2,4 +2,6 @@
 pyinstaller>=6.14,<7
 numpy>=2,<3
 Pillow>=11,<14
+simplejpeg>=1.10.1,<2
+pybase64>=1.4,<2
 obsws-python>=1.8,<2

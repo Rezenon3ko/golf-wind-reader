@@ -47,18 +47,23 @@ WHITE_S = 0.38
 @dataclass
 class OcrState:
     bank: dict = field(default_factory=dict)
+    glyph_ranks: dict = field(default_factory=dict, repr=False)
 
 _DEFAULT_OCR = OcrState()
 
 def rgb_to_hsv(rgb: np.ndarray) -> np.ndarray:
-    a = rgb.astype(np.float32) / 255.
-    r, g, b = np.moveaxis(a, -1, 0)
-    mx = a.max(axis=2)
-    d = mx - a.min(axis=2)
+    # 连续的单通道数组可直接做逐像素比较，避免对数万个长度为 3 的小数组做归约。
+    a = np.moveaxis(rgb, -1, 0).astype(np.float32, order="C")
+    a /= 255.
+    r, g, b = a
+    mx = np.maximum(np.maximum(r, g), b)
+    d = mx - np.minimum(np.minimum(r, g), b)
     safe = np.where(d > 1e-6, d, 1.)
-    h = np.where(mx == r, (g - b) / safe % 6.0,
+    h = np.where(mx == r, (g - b) / safe,
                  np.where(mx == g, (b - r) / safe + 2.0, (r - g) / safe + 4.0))
-    h = (h * 60.0) % 360.0
+    # 三个扇区分别在 [-1, 1]、[1, 3]、[3, 5]，只有负值需要回绕。
+    h = np.where(h < 0., h + 6., h) * 60.
+    h[h >= 360.] = 0.
     s = np.divide(d, mx, out=np.zeros_like(mx), where=mx > 1e-6)
     return np.stack([h, s, mx], axis=2).astype(np.float32, copy=False)
 
@@ -97,13 +102,16 @@ class Component:
         return self.y1 - self.y0 + 1
 
 def label_components(mask: np.ndarray, keep_pixels: bool = False,
-                     min_area: int = 1) -> list[Component]:
+                     min_area: int = 1, *, pixel_limit: float = math.inf) -> list[Component]:
     m = np.asarray(mask, dtype=bool)
     if not m.any():
         return []
     # 水平游程采用半开区间，端点相接也算八邻域。按原图行序保留并列的团块和像素。
-    ry, edges = np.nonzero(np.diff(m, axis=1, prepend=False, append=False))
-    ry, rx0, rx1 = ry[::2], edges[::2], edges[1::2]
+    edges = np.flatnonzero(np.diff(m, axis=1, prepend=False, append=False))
+    starts, ends = edges[::2], edges[1::2]
+    stride = m.shape[1] + 1
+    ry, rx0 = np.divmod(starts, stride)
+    rx1 = ends % stride
     parent = list(range(len(ry)))
 
     def find(i):
@@ -112,16 +120,13 @@ def label_components(mask: np.ndarray, keep_pixels: bool = False,
             i = parent[i]
         return i
 
-    rows, starts = np.unique(ry, return_index=True)
-    ends = [*starts[1:], len(ry)]
-    for i in np.flatnonzero(np.diff(rows) == 1):
-        lo, mid, hi = starts[i], starts[i+1], ends[i+1]
-        left = lo + np.searchsorted(rx1[lo:mid], rx0[mid:hi])
-        right = lo + np.searchsorted(rx0[lo:mid], rx1[mid:hi], side="right")
-        for cur, (a, b) in enumerate(zip(left, right), mid):
-            for prev in range(a, b):
-                x, y = find(cur), find(prev)
-                parent[max(x, y)] = min(x, y)
+    # 行尾有独立的结束位置。把游程平移到上一行，一次搜索所有相邻区间。
+    left = np.searchsorted(ends, starts - stride)
+    right = np.searchsorted(starts, ends - stride, side="right")
+    for cur, (a, b) in enumerate(zip(left, right)):
+        for prev in range(a, b):
+            x, y = find(cur), find(prev)
+            parent[max(x, y)] = min(x, y)
     roots = np.array([find(i) for i in range(len(ry))])
     lengths = (rx1 - rx0).astype(np.float64)
     order = np.argsort(roots, kind="stable")
@@ -136,9 +141,12 @@ def label_components(mask: np.ndarray, keep_pixels: bool = False,
         cx = float(((rx0[g] + rx1[g] - 1) / 2.0 * lengths[g]).sum() / area)
         cy = float((ry[g] * lengths[g]).sum() / area)
         pixels = None
-        if keep_pixels:
-            xs = np.concatenate([np.arange(a, b) for a, b in zip(rx0[g], rx1[g])])
-            pixels = np.column_stack((xs, np.repeat(ry[g], rx1[g] - rx0[g]))).astype(float)
+        # 仍保留超大背景块的统计量和排序，不为必定被排除的块展开整幅坐标。
+        if keep_pixels and area <= pixel_limit:
+            pixels = np.empty((area, 2), dtype=float)
+            counts = rx1[g] - rx0[g]
+            pixels[:, 0] = np.arange(area) + np.repeat(rx1[g] - counts.cumsum(), counts)
+            pixels[:, 1] = np.repeat(ry[g], counts)
         out.append(Component(area, x0, y0, x1, y1, cx, cy, pixels))
     out.sort(key=lambda c: -c.area)
     return out
@@ -340,8 +348,9 @@ def arrow_mask_band(hsv: np.ndarray, band: Band) -> np.ndarray:
     return (H >= h0) & (H <= h1) & (S >= smin) & (V >= vmin)
 
 def _grass_mask(rgb, r_margin=30, b_margin=50, v_min=150) -> np.ndarray:
-    R, G, B = np.moveaxis(rgb.astype(np.int16), -1, 0)
-    return (G > R + r_margin) & (G > B + b_margin) & (G > v_min)
+    R, G, B = np.moveaxis(rgb, -1, 0)
+    green = G.astype(np.int16)
+    return (green - R > r_margin) & (green - B > b_margin) & (green > v_min)
 
 def wind_range(band: Band) -> tuple[int, int]:
     return _BANDS.get(tuple(band), (1, MAX_WIND))[:2]
@@ -488,26 +497,26 @@ def _disc_has_arrow(arrow, fit: dict, min_px=120) -> bool:
     roi, inside = _ellipse_region(box, cx, cy, a, b)
     return bool((arrow[roi] & inside).sum() >= min_px)
 
-def _arrow_blobs(mask):
-    return label_components(mask, True, min_area=max(40, int(.00015 * mask.size)))
+def _arrow_blobs(mask, *, keep_pixels=False):
+    return label_components(mask, keep_pixels, min_area=max(40, int(.00015 * mask.size)),
+                            pixel_limit=.05 * mask.size)
 
 def _find_dial_by_arrow_color(rgb, hsv, arrow, verbose=False, side=None) -> Dial | None:
     img_h, img_w = rgb.shape[:2]
     am = arrow.copy()
     am[: int(0.03 * img_h), :] = False
-    vivid = _grass_mask(rgb)
     cands = []
-    for c in _arrow_blobs(am):
+    for c in _arrow_blobs(am, keep_pixels=True):
         if (c.area > .05*arrow.size or not .020*img_w <= c.size <= .095*img_w
                 or c.aspect > 2.8 or not _solid(c)
                 or not _in_gauge_zone(c.cx, c.cy, rgb.shape, side)):
             continue
         x0, y0, x1, y1 = _bounds(rgb.shape, int(c.cx), int(c.cy), int(c.size*1.1))
-        if vivid[y0:y1, x0:x1].sum() >= .8*c.area:
+        if _grass_mask(rgb[y0:y1, x0:x1]).sum() >= .8*c.area:
             cands.append(c)
     if not cands:
         return None
-    c = max(cands, key=lambda c: _cand_score(c, hsv))
+    c = max(cands, key=lambda c: _cand_score(c, hsv, rgb))
     panel_r = CONFIG.panel_r_frac * img_w
     disc_a = panel_r * CONFIG.disc_panel_ratio
     d = Dial(KIND_GAUGE, c.cx, c.cy + .30*disc_a, panel_r, anchored_by="arrow")
@@ -529,7 +538,8 @@ def _find_dial_by_disc(rgb, arrow, verbose=False, side=None) -> Dial | None:
     grass = _grass_mask(rgb) | arrow
     img_h, img_w = rgb.shape[:2]
     best = None
-    for comp in label_components(grass, True, min_area=300)[:20]:
+    max_area = int(.30*img_w) * int(.30*img_h)
+    for comp in label_components(grass, True, min_area=300, pixel_limit=max_area)[:20]:
         if (comp.area < .0012*img_h*img_w or comp.w > .30*img_w
                 or comp.h > .30*img_h or comp.aspect > 2):
             continue
@@ -643,25 +653,35 @@ def _mask_fragmented(*masks):
     return any(np.diff(m, axis=1).mean() > MASK_EDGE_DENSITY_MAX
                for m in masks if m.size and m.shape[1] >= 2)
 
+def _search_masks(rgb, hsv=None):
+    """分块换色，只保留整帧布尔掩膜。跨块的连通域仍在整图上计算。"""
+    white = np.empty(rgb.shape[:2], dtype=bool)
+    cyan = np.empty_like(white)
+    for y in range(0, len(rgb), 32):
+        rows = slice(y, y + 32)
+        tile = rgb_to_hsv(rgb[rows]) if hsv is None else hsv[rows]
+        white[rows] = (tile[..., 2] > WHITE_V) & (tile[..., 1] < WHITE_S)
+        cyan[rows] = arrow_mask(tile)
+    return white, cyan
+
 def find_dials(rgb: np.ndarray, hsv: np.ndarray | None = None,
-               verbose: bool = False, side: str | None = None) -> list[Dial]:
+               verbose: bool = False, side: str | None = None, *,
+               prior_only: bool = False) -> list[Dial]:
     d0 = _find_dial_by_prior(rgb, verbose, side)
     if d0 is not None and gauge_verified(rgb, d0, verbose):
         _calibrate_disc(rgb, d0, verbose)
         return [d0]
-    if hsv is None:
-        hsv = rgb_to_hsv(rgb)
+    if prior_only:
+        return []
     img_h, img_w = rgb.shape[:2]
-    white = (hsv[..., 2] > WHITE_V) & (hsv[..., 1] < WHITE_S)
-    cyan = arrow_mask(hsv)
+    white, cyan = _search_masks(rgb, hsv)
     if _mask_fragmented(white, cyan):
         if verbose:
             print("[跳过] 掩膜过于碎片化（这帧不像游戏画面）→ 不做整帧搜索")
         return []
     dials: list[Dial] = []
-    grass = None
     limit = .35 * min(img_h, img_w)
-    for comp in label_components(white, True, min_area=30):
+    for comp in label_components(white, True, min_area=30, pixel_limit=.02*white.size):
         w, h = comp.w, comp.h
         if (comp.area > .02*white.size or min(w, h) < 16 or comp.size > limit
                 or comp.aspect > 1.6 or not .03 <= comp.area/(w*h) <= .5):
@@ -677,15 +697,15 @@ def find_dials(rgb: np.ndarray, hsv: np.ndarray | None = None,
         cov = _ring_coverage(ring_pts, cx, cy)
         if cov < 0.78:
             continue
-        if grass is None:
-            grass = _grass_mask(rgb, GRASS_GMARGIN, GRASS_GMARGIN, GRASS_GMIN)
         rr = max(r - 2.0, r * 0.88)
         x0, y0, x1, y1 = _bounds(rgb.shape, cx, cy, rr)
         if min(x1-x0, y1-y0) < 2:
             continue
         yy, xx = np.ogrid[y0:y1, x0:x1]
         inside = (xx-cx)**2 + (yy-cy)**2 <= rr*rr
-        n_cyan, n_grass = ((m[y0:y1, x0:x1] & inside).sum() for m in (cyan, grass))
+        grass = _grass_mask(rgb[y0:y1, x0:x1], GRASS_GMARGIN, GRASS_GMARGIN, GRASS_GMIN)
+        n_cyan = (cyan[y0:y1, x0:x1] & inside).sum()
+        n_grass = (grass & inside).sum()
         disc_area = float(inside.sum())
         if n_cyan < 24 and n_grass < 0.08 * disc_area:
             continue
@@ -1027,23 +1047,44 @@ def _pick_elongated(mask, rr, min_elong=1.5, min_solid=0.0):
                 best, score = c.pixels, value
     return best
 
-def _arrow_crop(rgb, dial, box, ss):
+def _arrow_region(dial, box, ss):
+    return _region_mask(dial.cx, dial.cy, dial.r, dial.k, box, ss)
+
+@lru_cache(maxsize=2)
+def _region_mask(cx, cy, radius, k, box, ss):
+    # 只缓存与盘面几何有关的只读掩膜，不保留画面或上一帧的箭头。
+    dial = Dial(KIND_GAUGE, cx, cy, radius, k)
     x0, y0, x1, y1 = box
-    crop = Image.fromarray(rgb[y0:y1, x0:x1])
-    arr = np.asarray(crop.resize((crop.width*ss, crop.height*ss), Image.LANCZOS))
+    shape = ((y1-y0)*ss, (x1-x0)*ss)
     x, y = (dial.cx-x0)*ss, (dial.cy-y0)*ss
     r = dial.r*ss*.97
-    yy, xx = np.ogrid[:arr.shape[0], :arr.shape[1]]
-    valid = _disc_ellipse(dial, arr.shape[:2], ss, box)
+    yy, xx = np.ogrid[:shape[0], :shape[1]]
+    valid = _disc_ellipse(dial, shape, ss, box)
     valid &= (xx-x)**2 + (yy-y)**2 <= r*r
-    return arr, valid, x, y, r
+    valid.flags.writeable = False
+    return valid, x, y, r
+
+def _resize_arrow(rgb, box, ss, roi=None):
+    x0, y0, x1, y1 = box
+    crop = rgb[y0:y1, x0:x1]
+    if roi is not None:
+        # 插值前裁到盘面附近，按原图整数像素对齐，保留 Lanczos 的 3 像素支撑区。
+        ys, xs = roi
+        left, top = max(0, xs.start//ss-3), max(0, ys.start//ss-3)
+        right, bottom = math.ceil(xs.stop/ss)+3, math.ceil(ys.stop/ss)+3
+        crop = crop[top:bottom, left:right]
+    im = Image.fromarray(crop)
+    arr = np.asarray(im.resize((im.width*ss, im.height*ss), Image.LANCZOS))
+    if roi is None:
+        return arr
+    return arr[ys.start-top*ss:ys.stop-top*ss, xs.start-left*ss:xs.stop-left*ss]
 
 def measure_arrow_generic(rgb: np.ndarray, dial: Dial, k: float | None = None,
                           supersample: int = 2) -> ArrowReading | None:
     ss = max(1, int(supersample or 2))
     box = _dial_box(dial, rgb.shape)
-    arr, valid, cxs, cys, rr = _arrow_crop(rgb, dial, box, ss)
-    h, s, v = rgb_to_hsv(arr).transpose(2, 0, 1)
+    valid, cxs, cys, rr = _arrow_region(dial, box, ss)
+    h, s, v = rgb_to_hsv(_resize_arrow(rgb, box, ss)).transpose(2, 0, 1)
     grass = (h >= 70) & (h <= 115) & (s >= .45)
     strong = (s >= .60) | ((h >= 300) & (h <= 345) & (s >= .40))
     generic = valid & strong & (v >= .45) & ~grass
@@ -1070,7 +1111,7 @@ def measure_arrow(rgb: np.ndarray, hsv: np.ndarray, dial: Dial,
     if box[2] - box[0] < 10 or box[3] - box[1] < 10:
         return None
     ss = max(1, int(supersample or 4))
-    arr, valid, cxs, cys, rr = _arrow_crop(rgb, dial, box, ss)
+    valid, cxs, cys, rr = _arrow_region(dial, box, ss)
     if band is not None:
         # 只对盘内区域转换 HSV。点集仍以原图像素坐标返回。
         ys = np.flatnonzero(valid.any(axis=1))
@@ -1078,12 +1119,11 @@ def measure_arrow(rgb: np.ndarray, hsv: np.ndarray, dial: Dial,
         if not len(ys) or not len(xs):
             return None
         roi = np.s_[ys[0]:ys[-1]+1, xs[0]:xs[-1]+1]
-        clip = np.zeros_like(valid)
-        hb = rgb_to_hsv(arr[roi])
+        hb = rgb_to_hsv(_resize_arrow(rgb, box, ss, roi))
         local_x, local_y = cxs-xs[0], cys-ys[0]
         geometry = local_x, local_y, dial.r*ss, dial.k
     else:
-        hb = rgb_to_hsv(arr)
+        hb = rgb_to_hsv(_resize_arrow(rgb, box, ss))
         clip = arrow_mask(hb)
         if not clip.any() and hsv is not None:
             clip = ((hb[..., 0] > CYAN_H[0]) & (hb[..., 0] < CYAN_H[1]) &
@@ -1093,6 +1133,10 @@ def measure_arrow(rgb: np.ndarray, hsv: np.ndarray, dial: Dial,
 
     def pick(mask):
         comps = label_components(mask, keep_pixels=True, min_area=30)
+        if band is not None:
+            # 连通域仅在盘内扫描，测角前还原到原来的超采样坐标系。
+            for c in comps:
+                c.pixels += (xs[0], ys[0])
         center = (c for c in comps if _covers_shaft(c.pixels, cxs, cys, dial.r*ss, dial.k))
         if band is not None:
             main = next(center, None)
@@ -1121,7 +1165,7 @@ def measure_arrow(rgb: np.ndarray, hsv: np.ndarray, dial: Dial,
                         match.relaxed = relaxed
                     return match
                 mask = kept
-            clip[roi] = mask
+            clip = mask
         points = pick(clip)
         if points is None or len(points) < 60:
             continue
@@ -1152,11 +1196,12 @@ def measure_arrow(rgb: np.ndarray, hsv: np.ndarray, dial: Dial,
 def _solid(c, fill_min=0.25) -> bool:
     return c.area >= fill_min * float(max(c.w * c.h, 1))
 
-def _cand_score(c, hsv) -> float:
+def _cand_score(c, hsv, rgb=None) -> float:
     if c.pixels is None or not len(c.pixels):
         return 0.0
     x, y = c.pixels.astype(int).T
-    return float(np.median(hsv[y, x, 1])) * min(c.area / (c.w*c.h), 1.)
+    saturation = hsv[y, x, 1] if hsv is not None else rgb_to_hsv(rgb[y, x][:, None])[:, 0, 1]
+    return float(np.median(saturation)) * min(c.area / (c.w*c.h), 1.)
 
 def _column_runs(mask) -> list[tuple[int, int]]:
     edges = np.flatnonzero(np.diff(mask.any(axis=0), prepend=False, append=False))
@@ -1298,6 +1343,7 @@ def _glyph_sim_soft(a, b) -> float:
 
 def load_glyph_bank(path: str, state: OcrState | None = None) -> int:
     state = state or _DEFAULT_OCR
+    state.glyph_ranks.clear()
     try:
         with np.load(path, allow_pickle=False) as z:
             state.bank = {k: list(z[k]) for k in z.files}
@@ -1365,7 +1411,8 @@ def match_glyphs(crop: Image.Image,
                  state: OcrState | None = None,
                  accept=None,
                  best_effort: bool = False) -> tuple[str, float] | None:
-    bank = ((state or _DEFAULT_OCR).bank) or _DEFAULT_OCR.bank
+    state = state if state is not None and state.bank else _DEFAULT_OCR
+    bank = state.bank
     if not bank:
         return None
     m = _clean_white_mask(_bin_white(crop))
@@ -1375,7 +1422,16 @@ def match_glyphs(crop: Image.Image,
     @lru_cache(None)
     def rank(a, b):
         g = _glyph_norm(crop.crop((a, 0, b, crop.height)), band)
-        return None if g is None else _rank_glyph(g, bank)
+        if g is None:
+            return None
+        # 仅复用完全相同的归一化二值字形，切字、颜色核对和整值校验仍逐帧执行。
+        key = g.tobytes()
+        ranks = state.glyph_ranks
+        if key not in ranks:
+            if len(ranks) >= 64:
+                ranks.pop(next(iter(ranks)))
+            ranks[key] = _rank_glyph(g, bank)
+        return ranks[key]
 
     for win in _glyph_windows(crop, mask=m):
         out, worst, parts = "", 1.0, []
@@ -1439,7 +1495,9 @@ def wind_metrics(speed: float | None, theta: float | None) -> dict:
         return out
     t = math.radians(theta)
     cos_v, sin_v = math.cos(t), math.sin(t)
-    out = dict(theta_deg=round(theta, 1), theta_signed_deg=round(signed_angle(theta), 1),
+    # 显示精度下的 359.99° 就是 0°。分量仍用上面未取整的实测角度计算。
+    displayed = round(theta, 1) % 360.
+    out = dict(theta_deg=displayed, theta_signed_deg=round(signed_angle(displayed), 1),
                side="右" if 0 < theta < 180 else ("左" if theta > 180 else "—"),
                compass=compass_name(theta), cos=round(cos_v, 4), sin=round(sin_v, 4))
     if speed is not None:

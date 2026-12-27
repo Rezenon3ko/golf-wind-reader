@@ -18,6 +18,7 @@ echo "[2/3] 构建 $APP"
 
 echo "[3/3] 检查应用签名和模板"
 codesign --verify --deep --strict "$APP"
+"$APP/Contents/MacOS/$NAME" --self-test
 for bank in glyph_bank.npz speed_labels.npz; do
     cmp "$bank" "$APP/Contents/Resources/$bank"
 done

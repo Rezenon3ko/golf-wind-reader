@@ -22,8 +22,8 @@ def analysis_options():
         pathex=[str(ROOT)],
         datas=[(str(ROOT / name), ".") for name in ("glyph_bank.npz", "speed_labels.npz")],
         hookspath=[str(PACKAGING / "hooks")],
-        # 低频定位路径也需要随机采样和线性代数。保留 Tk、编码、SSL 与认证依赖。
-        hiddenimports=["numpy.random", "numpy.linalg"],
+        # 备用定位调用 default_rng，NumPy 的二进制扩展在首次使用时才导入 secrets。
+        hiddenimports=["numpy.random", "numpy.linalg", "secrets"],
         excludes=[
             "matplotlib", "scipy", "pandas", "IPython", "pytest", "tkinter.test",
             "numpy.testing", "numpy.f2py", "numpy.distutils", "numpy.fft",

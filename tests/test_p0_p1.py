@@ -2,6 +2,7 @@
 from contextlib import redirect_stdout
 from dataclasses import replace
 import io
+import math
 import os
 from pathlib import Path
 import tempfile
@@ -32,16 +33,17 @@ def reading(value=7, **kwargs):
 
 def push(rec, fr, n, start=100):
     for i in range(n):
-        with patch.object(O.time, "time", return_value=start+i/4):
+        with patch.object(O.time, "time", return_value=start+i/O.FPS):
             rec._update_lock(fr)
 
 
 class VotingTests(unittest.TestCase):
     def test_strict_locks_after_span(self):
         rec = reader()
-        push(rec, reading(), 3)
+        n = max(O.LOCK_EARLY_VOTES, O.LOCK_MIN_VOTES, math.ceil(O.LOCK_EARLY_SPAN_S * O.FPS) + 1)
+        push(rec, reading(), n-1)
         self.assertIsNone(rec.locked)
-        push(rec, reading(), 1, 100.75)
+        push(rec, reading(), 1, 100+(n-1)/O.FPS+1e-6)
         self.assertEqual(rec.locked, 7)
 
     def test_weak_or_unverified_never_locks(self):
@@ -50,7 +52,7 @@ class VotingTests(unittest.TestCase):
                         {"band_source": "generic"}, {"arrow_band": W.wind_color(3)}):
             with self.subTest(changes=changes):
                 rec = reader()
-                push(rec, reading(**changes), 14)
+                push(rec, reading(**changes), O._frames(O.WIND_MEASURE_S) + 2)
                 self.assertFalse(rec.votes)
                 self.assertIsNone(rec.locked)
                 self.assertEqual(rec.choice_options[0][0], 7)

@@ -64,6 +64,12 @@ if not exist "%EXE%" (
     pause
     exit /b 1
 )
+start "" /wait "%EXE%" --self-test
+if errorlevel 1 (
+    echo [X] Packaged recognition self-test failed.
+    pause
+    exit /b 1
+)
 echo    Output: "%EXE%"
 echo    First run may take a few seconds (single-file exe unpacks itself).
 echo    The app talks to OBS on this machine - OBS + WebSocket must be running.

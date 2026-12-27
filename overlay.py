@@ -5,12 +5,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import queue
 import sys
 import threading
 import time
 import tkinter as tk
 import tkinter.font as tkfont
+from collections import deque
 from contextlib import suppress
 from dataclasses import asdict
 from functools import lru_cache
@@ -77,6 +77,7 @@ def wind_arrow(theta: float) -> str:
 
 HOLD_BAD = O._frames(1.5)
 HOLD_SEC = 2.5
+POLL_MS = 16
 LOG_ROLL = 512 * 1024
 LOG_LINE_MAX = 320
 DUMP_BUDGET = 2 * 1024 * 1024
@@ -102,7 +103,7 @@ SAMPLES = (("→  15 m/s", "+179.9°", "→ 13.55", "↑ 13.55"),
 class Reader(threading.Thread):
     _DUMPS = 0
 
-    def __init__(self, out: queue.Queue, stop: threading.Event):
+    def __init__(self, out: deque, stop: threading.Event):
         super().__init__(daemon=True)
         self.out, self.stop = out, stop
         self.rec = None
@@ -110,9 +111,12 @@ class Reader(threading.Thread):
         self.last_ok = None
         self.bad = 0
         self.next_difference = self.next_angle_log = self.next_beat = 0.
+        self.beat_start = None
+        self.beat_count = 0
 
     def run(self) -> None:
         src, backoff = None, 3.
+        clock = O.FrameClock()
         _migrate_old_artifacts()
         self._log(f"启动：v{APP_VERSION} / {sys.platform} / Python {sys.version.split()[0]} / "
                   f"{O.FPS:g} 次每秒 / 日志 {os.path.join(_artifact_dir(), 'nss-overlay.log')}")
@@ -124,9 +128,10 @@ class Reader(threading.Thread):
                         self.rec = O.Recognizer(SimpleNamespace(verbose=False))
                         self._log(f"识别模式 {self.rec.mode} 测角模式 {self.rec.angle_mode}")
                     src = O.make_source()
+                    self.beat_start, self.beat_count, self.next_beat = None, 0, 0.
                     backoff = 3.
                     self._log(f"已连接：{src.note}")
-                    self.out.put(dict(kind="status", text=f"已连接：{src.source}，等待画面…"))
+                    self.out.append(dict(kind="status", text=f"已连接：{src.source}，等待画面…"))
                 except Exception as exc:
                     if self.rec is None:
                         self._report(f"初始化失败：{exc}")
@@ -134,10 +139,11 @@ class Reader(threading.Thread):
                         self._report(f"连接 OBS 失败：{exc}", connection=True)
                     src = None
             if src is not None:
-                t0 = time.time()
+                delay = clock.delay(time.monotonic())
+                if delay > 0 and self.stop.wait(delay):
+                    break
                 try:
-                    if self._one_frame(src, self.rec, t0):
-                        self.stop.wait(max(0, 1/O.FPS - (time.time()-t0)))
+                    if self._one_frame(src, self.rec, time.monotonic()):
                         continue
                 except Exception as exc:
                     self._report(f"识别线程异常：{exc}")
@@ -170,7 +176,7 @@ class Reader(threading.Thread):
             self._last_msg, self._last_msg_t = msg, now
         print("\n" + msg)
         self._log(msg)
-        self.out.put(dict(kind="error", text=self._conn_hint(msg) if connection else self._brief(msg)))
+        self.out.append(dict(kind="error", text=self._conn_hint(msg) if connection else self._brief(msg)))
 
     @staticmethod
     def _brief(text: str, limit: int = 60) -> str:
@@ -178,24 +184,25 @@ class Reader(threading.Thread):
         return one if len(one) <= limit else one[:limit] + "…"
 
     def _one_frame(self, src, rec, t0: float) -> bool:
-        rgb = src.read()
-        t_read = time.time() - t0
+        rgb = src.read(reuse=True)
+        t_read = time.monotonic() - t0
         if rgb is None:
             rec._wind_gone()
             msg = src.status_message()
             self._log(msg)
-            self.out.put({"kind": "status", "text": self._brief(msg)})
+            self.out.append({"kind": "status", "text": self._brief(msg)})
             return not src.dead
         try:
-            t1 = time.time()
+            t1 = time.monotonic()
             st = rec.recognize(rgb)
-            t_rec = time.time() - t1
+            t_rec = time.monotonic() - t1
         except Exception as exc:
             self._report(f"识别出错：{exc}")
             with suppress(Exception):
                 rec.reset()
             return True
-        now = time.time()
+        now = time.monotonic()
+        self.beat_count += 1
         if st.get("label_diff") and now >= self.next_difference:
             self.next_difference = now + 2.0
             self._log("旁路结果不同 " + self._evidence(st))
@@ -210,7 +217,9 @@ class Reader(threading.Thread):
         if now >= self.next_beat:
             self.next_beat = now + 10.0
             try:
-                self._heartbeat(src, st, t_read, t_rec)
+                rate = self.beat_count / (now - self.beat_start) if self.beat_start is not None else None
+                self.beat_start, self.beat_count = now, 0
+                self._heartbeat(src, st, t_read, t_rec, rate)
             except Exception as exc:
                 self._log(f"体检行拼装失败：{exc!r}")
         if st.get("lock_event"):
@@ -225,16 +234,16 @@ class Reader(threading.Thread):
         if rej or failure or st.get("lock_mismatch"):
             self._dump(rgb, st)
         if st.get("ok"):
-            self.last_ok, self.bad = time.time(), 0
+            self.last_ok, self.bad = now, 0
         else:
             self.bad += 1
-            if self.last_ok is not None and (self.bad < HOLD_BAD or time.time()-self.last_ok < HOLD_SEC):
+            if self.last_ok is not None and (self.bad < HOLD_BAD or now-self.last_ok < HOLD_SEC):
                 return True
         st["kind"] = "result"
-        self.out.put(st)
+        self.out.append(st)
         return True
 
-    def _heartbeat(self, src, st, t_read, t_rec):
+    def _heartbeat(self, src, st, t_read, t_rec, rate):
         tq, td = getattr(src, "last_timing", (0., 0.))
         d, arrow, speed = st.get("dial"), st.get("arrow"), st.get("speed")
         where = "没定位到风盘"
@@ -255,7 +264,7 @@ class Reader(threading.Thread):
         if box:
             where += f" 数字框{box}"
         self._log(f"取帧 {t_read*1000:.0f}ms（请求 {tq*1000:.0f} / 解码 {td*1000:.0f}）"
-                  f" | 识别 {t_rec*1000:.0f}ms | 风速 {_num(speed)} "
+                  f" | 识别 {t_rec*1000:.0f}ms | 实际 {_num(rate, '.2f')} 次/秒 | 风速 {_num(speed)} "
                   f"θ={_num(st.get('theta'), '.1f')} | {where}")
 
     @staticmethod
@@ -354,7 +363,8 @@ class Overlay:
     COEF_DIGITS = 4
 
     def __init__(self, args):
-        self.q = queue.Queue()
+        # 界面只显示最新状态，拖动窗口或打开菜单时也不积压旧读数。
+        self.q = deque(maxlen=1)
         self.stop = threading.Event()
         self.ok = False
         self._render_err, self._render_err_t = "", 0.0
@@ -446,7 +456,7 @@ class Overlay:
         self._alpha = args.alpha
         self.reader = Reader(self.q, self.stop)
         self.reader.start()
-        self.root.after(80, self._poll)
+        self.root.after(POLL_MS, self._poll)
 
     def _screen(self):
         return self.root.winfo_screenwidth(), self.root.winfo_screenheight()
@@ -540,10 +550,7 @@ class Overlay:
             self.menu.grab_release()
 
     def _poll(self):
-        latest = None
-        with suppress(queue.Empty):
-            while True:
-                latest = self.q.get_nowait()
+        latest = self.q.pop() if self.q else None
         if latest is not None:
             try:
                 self._render(latest)
@@ -552,7 +559,7 @@ class Overlay:
                 if f"{exc!r}" != self._render_err or now - self._render_err_t > 10.0:
                     self._render_err, self._render_err_t = f"{exc!r}", now
                     Reader._log(f"窗口渲染出错（跳过这一帧，继续刷新）：{exc!r}")
-        self.root.after(80, self._poll)
+        self.root.after(POLL_MS, self._poll)
 
     def _render(self, st: dict):
         kind = st.get("kind")
@@ -572,7 +579,7 @@ class Overlay:
         for w in (self.l_ang, self.l_lon):
             w.pack_configure(padx=(self.gap, 0))
         wind = st["wind"]
-        ang = wind.get("theta_signed_deg") or wind.get("theta_deg")
+        ang = wind.get("theta_signed_deg", wind.get("theta_deg"))
         speed = st.get("speed")
         text = O.speed_text(st) + " m/s"
         if speed is not None and st.get("speed_locked"):
@@ -799,12 +806,21 @@ def _alpha_arg(v: str) -> float:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="NSS 高尔夫风向 —— 桌面悬浮窗")
+    p.add_argument("--self-test", action="store_true", help="离线检查截图解码、备用定位和两份模板")
     p.add_argument("--alpha", type=_alpha_arg, default=0.5,
                    help=f"窗口不透明度 {ALPHA_MIN}~1，默认 0.5")
     return p
 
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
+    if args.self_test:
+        try:
+            O.check_runtime()
+        except Exception as exc:
+            print(f"自检失败：{exc}", file=sys.stderr)
+            return 1
+        print(f"NSS风向识别 {APP_VERSION} 自检通过")
+        return 0
     Overlay(args).run()
     return 0
 

@@ -36,6 +36,8 @@ jobs:
           $exe = Get-Item 'dist/NSS风向识别.exe'
           $version = python -c "from version import __version__; print(__version__)"
           if ($exe.VersionInfo.ProductVersion -ne $version) { throw "exe 版本号不一致" }
+          $probe = Start-Process -FilePath $exe.FullName -ArgumentList "--self-test" -Wait -PassThru
+          if ($probe.ExitCode -ne 0) { throw "exe 解码、定位或模板自检失败" }
           python -m pip install "websockets>=14,<16"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python tests/smoke_bundle.py $exe.FullName
