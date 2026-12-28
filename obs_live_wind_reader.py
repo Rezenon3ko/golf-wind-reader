@@ -29,6 +29,7 @@ except ImportError:
 
 import wind_reader as W
 import speed_labels as L
+from version import APP_NAME
 
 def _safe_stdio() -> None:
     for name in ("stdout", "stderr"):
@@ -981,7 +982,7 @@ def print_test_report(st: dict, rgb) -> None:
     print(sep)
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="OBS 直播风向识别，默认持续抓帧",
+    p = argparse.ArgumentParser(description=f"{APP_NAME} · OBS 直播风向识别，默认持续抓帧",
         epilog='示例  python3 obs_live_wind_reader.py --game nss -t --obs-source "视频采集设备"')
     add_game_option(p)
     p.add_argument("-t", "--test", action="store_true", help="识别一帧，打印详情并退出")

@@ -26,13 +26,19 @@ jobs:
       - name: 打包
         run: python -m PyInstaller --noconfirm --clean packaging/exe.spec
 
-      - name: 核对 Windows 成品版本
+      - name: 核对 Windows 成品名称和版本
+        id: verify
         run: |
-          $exe = Get-Item 'dist/NSS风向识别.exe'
-          $version = python -c "from version import __version__; print(__version__)"
+          $env:PYTHONUTF8 = "1"
+          $name, $version = python -c "from version import APP_NAME, __version__; print(APP_NAME); print(__version__)"
+          $exe = Get-Item -LiteralPath "dist/$name.exe" -ErrorAction Stop
+          if ($exe.VersionInfo.ProductName -ne $name -or $exe.VersionInfo.FileDescription -ne $name -or $exe.VersionInfo.OriginalFilename -ne $exe.Name) {
+            throw "exe 名称不一致"
+          }
           if ($exe.VersionInfo.ProductVersion -ne $version) { throw "exe 版本号不一致" }
           $probe = Start-Process -FilePath $exe.FullName -ArgumentList "--self-test" -Wait -PassThru
           if ($probe.ExitCode -ne 0) { throw "exe 解码、定位或模板自检失败" }
+          "name=$name" >> $env:GITHUB_OUTPUT
 
       # 版本 tag 走 Release 附件，不占 Actions 产物配额
       - name: 发布到 Release
@@ -42,13 +48,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="$GITHUB_REF_NAME"
-          title="NSS风向识别 ${tag#v}"
+          title="${{ steps.verify.outputs.name }} ${tag#v}"
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release edit "$tag" --title "$title"
           else
             gh release create "$tag" --title "$title" --notes "Windows x64 便携版（单文件 exe）。"
           fi
-          gh release upload "$tag" "dist/NSS风向识别.exe" --clobber
+          gh release upload "$tag" "dist/${{ steps.verify.outputs.name }}.exe" --clobber
 
       # 普通分支推送仍保留 Actions 产物，方便快速下载
       - name: 上传 Actions 产物
@@ -57,7 +63,7 @@ jobs:
         continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
-          name: NSS风向识别-exe
-          path: dist/NSS风向识别.exe
+          name: ${{ steps.verify.outputs.name }}-exe
+          path: dist/${{ steps.verify.outputs.name }}.exe
           if-no-files-found: error
           retention-days: 1

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""NSS 高尔夫置顶读数窗口。识别线程通过队列向 Tk 主线程发送状态、读数和风速候选。"""
+"""高尔夫置顶读数窗口。识别线程通过队列向 Tk 主线程发送状态、读数和风速候选。"""
 from __future__ import annotations
 
 import argparse
@@ -22,9 +22,9 @@ from PIL import Image
 
 import obs_live_wind_reader as O
 from obs_live_wind_reader import _num
-from version import __version__ as APP_VERSION
+from version import APP_NAME, __version__ as APP_VERSION
 
-LOG_DIR_NAME = "NSS日志"
+LOG_DIR_NAME = f"{APP_NAME}日志"
 
 def _program_dir() -> str:
     if not getattr(sys, "frozen", False):
@@ -112,7 +112,7 @@ class Reader(threading.Thread):
         src, backoff = None, 3.
         clock = O.FrameClock()
         _migrate_old_artifacts()
-        self._log(f"启动：v{APP_VERSION} / {sys.platform} / Python {sys.version.split()[0]} / "
+        self._log(f"启动：{APP_NAME} v{APP_VERSION} / {sys.platform} / Python {sys.version.split()[0]} / "
                   f"{O.FPS:g} 次每秒 / 日志 {os.path.join(_artifact_dir(), 'nss-overlay.log')}")
         self._prune_dumps()
         while not self.stop.is_set():
@@ -370,7 +370,7 @@ def choose_game(root):
     choice = None
     win = tk.Toplevel(root)
     win.withdraw()
-    win.title("风向识别")
+    win.title(APP_NAME)
     win.resizable(False, False)
     win.configure(bg=BG, padx=24, pady=20)
 
@@ -406,7 +406,7 @@ class Overlay:
         self._render_err, self._render_err_t = "", 0.0
         self.root = root
         self.reader = Reader(self.q, self.stop, args.game)
-        root.title(f"风向识别 · {O.GAMES[args.game]}")
+        root.title(f"{APP_NAME} · {O.GAMES[args.game]}")
         root.resizable(False, False)
         root.configure(bg=BG)
         root.attributes("-topmost", True)
@@ -485,7 +485,7 @@ class Overlay:
         for seq in ("<Button-3>", "<Button-2>"):
             root.bind(seq, self._popup)
         self.menu = tk.Menu(root, tearoff=0)
-        self.menu.add_command(label=f"风向识别 v{APP_VERSION} · {O.GAMES[args.game]}", state="disabled")
+        self.menu.add_command(label=f"{APP_NAME} v{APP_VERSION} · {O.GAMES[args.game]}", state="disabled")
         self.menu.add_separator()
         self.menu.add_command(label="放大", command=lambda: self._zoom(SCALE_STEP))
         self.menu.add_command(label="缩小", command=lambda: self._zoom(1.0 / SCALE_STEP))
@@ -798,7 +798,7 @@ def _alpha_arg(v: str) -> float:
     return a
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="NSS 高尔夫风向 —— 桌面置顶读数窗口")
+    p = argparse.ArgumentParser(description=f"{APP_NAME} · 高尔夫风向置顶读数窗口")
     O.add_game_option(p)
     p.add_argument("--self-test", action="store_true", help="离线检查截图解码、备用定位和两份模板")
     p.add_argument("--alpha", type=_alpha_arg, default=1.0,
@@ -813,9 +813,10 @@ def main(argv=None) -> int:
         except Exception as exc:
             print(f"自检失败：{exc}", file=sys.stderr)
             return 1
-        print(f"NSS风向识别 {APP_VERSION} 自检通过")
+        print(f"{APP_NAME} {APP_VERSION} 自检通过")
         return 0
     root = tk.Tk()
+    root.tk.call("tk", "appname", APP_NAME)
     root.withdraw()
     if args.game is None:
         args.game = choose_game(root)

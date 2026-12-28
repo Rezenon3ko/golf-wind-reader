@@ -5,8 +5,9 @@ from runpy import run_path
 
 PACKAGING = Path(__file__).resolve().parent
 ROOT = PACKAGING.parent
-VERSION = run_path(str(ROOT / "version.py"))["__version__"]
-DEFAULT_NAME = "NSS风向识别"
+_metadata = run_path(str(ROOT / "version.py"))
+VERSION = _metadata["__version__"]
+DEFAULT_NAME = _metadata["APP_NAME"]
 NAME = os.environ.get("NSS_APP_NAME") or DEFAULT_NAME
 if NAME in (".", "..") or any(c in NAME for c in "/\\:"):
     raise ValueError("NSS_APP_NAME 只能是文件名")

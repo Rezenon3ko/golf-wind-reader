@@ -57,7 +57,8 @@ if errorlevel 1 (
 rem ---- 4. done --------------------------------------------------------------
 echo [4/4] Done.
 echo.
-if not defined NSS_APP_NAME set "NSS_APP_NAME=NSS风向识别"
+set "PYTHONUTF8=1"
+if not defined NSS_APP_NAME for /f "delims=" %%N in ('%VENV%\Scripts\python.exe -c "from version import APP_NAME; print(APP_NAME)"') do set "NSS_APP_NAME=%%N"
 set "EXE=%NSS_DIST_DIR%\%NSS_APP_NAME%.exe"
 if not exist "%EXE%" (
     echo [X] Missing "%EXE%"
