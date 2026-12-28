@@ -1,8 +1,8 @@
-"""NSS 高尔夫风盘识别。瞄准方向为 0°，顺时针为正，坐标以图像左上为原点。"""
+"""NSSR / NSS 高尔夫风盘识别。瞄准方向为 0°，顺时针为正，坐标以图像左上为原点。"""
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 
 import numpy as np
@@ -20,6 +20,9 @@ WIND_COLORS = ((1, 5, "青", (178.0, 194.0), 0.70, 0.72),
 
 Band = tuple[float, float, float, float]
 _BANDS = {(*h, s, v): (lo, hi, name) for lo, hi, name, h, s, v in WIND_COLORS}
+# 色档和候选统一用 NSS 的键，NSSR 只在像素分割时换成自己的阈值。
+_NSSR_MASKS = dict(zip(_BANDS, ((174., 196., .50, .70), (59., 85., .55, .70),
+                                (305., 340., .40, .65))))
 
 @dataclass
 class Config:
@@ -38,7 +41,6 @@ CYAN_V = 0.42
 TOPFACE_V = 0.80
 GLYPH_MIN_AREA_FRAC = 0.15
 DISC_MASK_PAD = 1.45
-DISC_COVER_FRAC = 0.50
 GRASS_GMARGIN = 15
 GRASS_GMIN = 95
 WHITE_V = 0.68
@@ -47,6 +49,7 @@ WHITE_S = 0.38
 @dataclass
 class OcrState:
     bank: dict = field(default_factory=dict)
+    nssr: dict = field(default_factory=dict)
     glyph_ranks: dict = field(default_factory=dict, repr=False)
 
 _DEFAULT_OCR = OcrState()
@@ -266,10 +269,12 @@ def _ellipse_region(box, cx, cy, a, b):
     return np.s_[y0:y1, x0:x1], ((x-cx)/a)**2 + ((y-cy)/b)**2 <= 1
 
 def _disc_ellipse(dial, shape, ss=1., box=(0, 0, 0, 0), pad=DISC_MASK_PAD):
-    a = CONFIG.disc_panel_ratio * dial.r * pad * ss
+    ratio = NSSR_DISC_RATIO if dial.nssr else CONFIG.disc_panel_ratio
+    a = ratio * dial.r * pad * ss
     b = a * dial.k
     cx = (dial.cx - box[0]) * ss
-    cy = (dial.cy - .30*dial.r*CONFIG.disc_panel_ratio - box[1]) * ss
+    offset = NSSR_DISC_Y if dial.nssr else .30*ratio
+    cy = (dial.cy - offset*dial.r - box[1]) * ss
     out = np.zeros(shape, dtype=bool)
     bounds = _bounds(shape, cx, cy, a, b, extra=1)
     if bounds[2] > bounds[0] and bounds[3] > bounds[1]:
@@ -277,21 +282,20 @@ def _disc_ellipse(dial, shape, ss=1., box=(0, 0, 0, 0), pad=DISC_MASK_PAD):
         out[roi] = inside
     return out
 
-def _disc_turf_coverage(rgb, cx, cy, r, k):
-    a = CONFIG.disc_panel_ratio * r
-    b, cy = a*k, cy - .30*r*CONFIG.disc_panel_ratio
-    box = _bounds(rgb.shape, cx, cy, int(a*1.1), int(b*1.1), extra=1)
-    if box[2]-box[0] < 8 or box[3]-box[1] < 8:
-        return 0.
-    roi, inside = _ellipse_region(box, cx, cy, a, b)
-    return float((_grass_mask(rgb[roi], 25, 45, 140) & inside).sum() / max(1, inside.sum()))
-
 def _disc_geometry(rgb, dial) -> tuple | None:
     r = dial.r
-    x0, y0, x1, y1 = _bounds(rgb.shape, dial.cx, dial.cy, 1.45*r)
+    if dial.nssr:
+        ratio, offset = NSSR_DISC_RATIO, NSSR_DISC_Y
+        box = _bounds(rgb.shape, dial.cx, dial.cy-offset*r, .68*r, .55*r)
+        green = (100, 145, .40, .62)
+    else:
+        ratio, offset = CONFIG.disc_panel_ratio, .22
+        box = _bounds(rgb.shape, dial.cx, dial.cy, 1.45*r)
+        green = (70, 115, .42, .50)
+    x0, y0, x1, y1 = box
     if x1 - x0 < 40 or y1 - y0 < 40:
         return None
-    vivid = arrow_mask_band(rgb_to_hsv(rgb[y0:y1, x0:x1]), (70, 115, .42, .50))
+    vivid = arrow_mask_band(rgb_to_hsv(rgb[y0:y1, x0:x1]), green)
     comps = label_components(vivid, min_area=max(120, int(0.05 * r * r)))
     if not comps:
         return None
@@ -300,7 +304,7 @@ def _disc_geometry(rgb, dial) -> tuple | None:
     m[roi] = vivid[roi]
     # 填孔不改变每列的上下边界，但会影响面积门限。
     filled = m.sum() + sum(c.area for c in label_components(~m) if c.enclosed(m.shape))
-    if filled < 0.15 * (0.522 * r) ** 2 * math.pi:
+    if filled < 0.15 * (ratio * r) ** 2 * math.pi:
         return None
     cols = np.flatnonzero(m.any(axis=0))
     top, bot = m.argmax(axis=0), len(m)-1-m[::-1].argmax(axis=0)
@@ -320,8 +324,8 @@ def _disc_geometry(rgb, dial) -> tuple | None:
         return None
     cx, cy = float(fit["cx"]) + x0, float(fit["cy"]) + y0
     a, b = float(fit["a"]), float(fit["b"])
-    if (a < b or abs(a - CONFIG.disc_panel_ratio*r) > .05*r
-            or abs(cx - dial.cx) > .08*r or abs(cy - (dial.cy - .22*r)) > .08*r):
+    if (a < b or abs(a - ratio*r) > .05*r
+            or abs(cx - dial.cx) > .08*r or abs(cy - (dial.cy - offset*r)) > .08*r):
         return None
     return cx, cy, a, b
 
@@ -380,7 +384,8 @@ def detect_arrow_band(rgb: np.ndarray, dial: Dial,
     y, x = np.ogrid[:y1-y0, :x1-x0]
     core = _in_shaft(x, y, dial.cx-x0, dial.cy-y0, dial.r, dial.k)
     hsv = rgb_to_hsv(crop[core][:, None, :])
-    counts = [arrow_mask_band(hsv, _relax_band(b, relax, relax)).sum() for b in _BANDS]
+    bands = _NSSR_MASKS.values() if dial.nssr else _BANDS
+    counts = [arrow_mask_band(hsv, _relax_band(b, relax, relax)).sum() for b in bands]
     if max(counts) >= max(12, min_px * (dial.r / 115.2)**2):
         return tuple(_BANDS)[np.argmax(counts)]
 
@@ -391,6 +396,9 @@ def _relax_band(band, ds=0.30, dv=0.30) -> Band:
 GAUGE_PRIOR = (0.8802, 0.1296, 0.0600)
 GAUGE_PRIOR_LEFT = (1.0 - GAUGE_PRIOR[0], GAUGE_PRIOR[1], GAUGE_PRIOR[2])
 GAUGE_PRIORS = (("右", GAUGE_PRIOR), ("左", GAUGE_PRIOR_LEFT))
+# 1080p 下白环中心 (1690, 158)，半径约 116.7。绿色顶面中心比白环高 33 px。
+NSSR_PRIOR = (1690/1920, 158/1080, 116.7/1920)
+NSSR_DISC_RATIO, NSSR_DISC_Y, NSSR_K = .565, .286, .79
 GAUGE_ZONE_TOL_X = 0.06
 GAUGE_ZONE_TOL_Y = 0.10
 GAUGE_RING_MIN = 0.75
@@ -405,6 +413,44 @@ class Dial:
     k: float = DEFAULT_K
     anchored_by: str = ""
     disc: tuple | None = None
+    nssr: bool = False
+
+    @property
+    def game(self):
+        return "nssr" if self.nssr else "nss"
+
+def prior_dials(rgb, side=None, *, nssr=True):
+    h, w = rgb.shape[:2]
+    for name, (fx, fy, fr) in GAUGE_PRIORS:
+        if side is not None and side != name:
+            continue
+        if nssr:
+            fx, fy, fr = NSSR_PRIOR
+            if name == "左":
+                fx = 1 - fx
+            d = Dial(KIND_GAUGE, fx*w-.5, fy*h-.5, fr*w, NSSR_K,
+                     "NSSR-" + name, nssr=True)
+            # 小偏移也可能通过白环覆盖检查，却会使居中的双位数被误判成单字。
+            aligned = align_ring(rgb, d)
+            if aligned and max(abs(aligned.cx-d.cx), abs(aligned.cy-d.cy),
+                               abs(aligned.r-d.r)) > .012*d.r:
+                d = aligned
+            yield d
+        else:
+            yield Dial(KIND_GAUGE, fx*w, fy*h, fr*w, anchored_by="unit-" + name)
+
+def align_ring(rgb, d):
+    """白环偏离预设位置时，去除异常采样点后再拟合一次。"""
+    points = L.ring_peaks(rgb, d)
+    if len(points) < 42:
+        return None
+    cx, cy, r = fit_circle_ls(points)
+    residual = abs(np.hypot(points[:, 0]-cx, points[:, 1]-cy) - r)
+    good = points[residual <= .035*d.r]
+    if len(good) >= 40:
+        cx, cy, r = fit_circle_ls(good)
+        if math.hypot(cx-d.cx, cy-d.cy) <= d.r*.13 and .92 < r/d.r < 1.08:
+            return replace(d, cx=cx, cy=cy, r=r, disc=None)
 
 def _ring_coverage(pts, cx, cy, nbins=72) -> float:
     ang = np.degrees(np.arctan2(pts[:, 0] - cx, -(pts[:, 1] - cy))) % 360.0
@@ -576,72 +622,48 @@ def _find_dial_by_arrow(rgb, arrow, verbose=False, side=None) -> Dial | None:
         return d
     return None
 
-def _extent(blobs):
-    return (min(c.x0 for c in blobs), min(c.y0 for c in blobs),
-            max(c.x1 for c in blobs), max(c.y1 for c in blobs))
-
 def _find_dial_by_prior(rgb, verbose=False, side=None) -> Dial | None:
-    img_h, img_w = rgb.shape[:2]
-    priors = [(name, x*img_w, y*img_h, r*img_w) for name, (x, y, r) in GAUGE_PRIORS
-              if side is None or name == side]
-    for name, cx, cy, r in priors:
-        x0, y0, x1, y1 = _bounds(rgb.shape, cx, cy, int(1.5*r))
-        if x1 - x0 < 20 or y1 - y0 < 20:
-            continue
-        win = rgb[y0:y1, x0:x1]
-        green = _grass_mask(win, 25, 45, 140)
-        comps = label_components(green, min_area=int(0.02 * r * r))
-        exp_cy = cy - 0.30 * r * CONFIG.disc_panel_ratio
-        near = [c for c in comps
-                if math.hypot((x0 + c.cx) - cx, (y0 + c.cy) - exp_cy) <= 0.6 * r]
-        if not near:
-            continue
-        x0, y0, x1, y1 = _extent(near)
-        bw, bh = x1-x0, y1-y0
-        if (not .6 <= bw/max(bh, 1) <= 1.5 or bw*bh < .5*math.pi*(r*.5)**2
-                or sum(c.area for c in near) < .25*math.pi*(bw/2)*(bh/2)):
-            continue
-        d = Dial(KIND_GAUGE, cx, cy, r, anchored_by=f"prior-{name}")
-        if verbose:
-            print(f"[定位] 先验({name})：草地 {bw}×{bh}（{len(near)} 块）"
-                  f" -> 中心=({cx:.0f},{cy:.0f}) r={r:.0f}")
-        return d
-    for name, cx, cy, r in priors:
-        cov = _disc_turf_coverage(rgb, cx, cy, r, DEFAULT_K)
-        if cov < DISC_COVER_FRAC:
-            continue
-        d = Dial(KIND_GAUGE, cx, cy, r, anchored_by=f"layout-{name}")
-        if detect_arrow_band(rgb, d, min_px=60, relax=0.30) is None:
-            continue
-        if verbose:
-            print(f"[定位] 版式({name})：圆盘草地覆盖 {cov:.2f} + 盘内有箭头"
-                  f" -> 中心=({cx:.0f},{cy:.0f}) r={r:.0f}")
-        return d
+    # 即使白环对比度很高，圆心也可能偏移。小于半径 2% 的差异保持预设位置，避免像素取整抖动。
+    for d in prior_dials(rgb, side, nssr=False):
+        aligned = align_ring(rgb, d)
+        if aligned is not None and max(abs(aligned.cx-d.cx), abs(aligned.cy-d.cy),
+                                       abs(aligned.r-d.r)) > .02*d.r:
+            if gauge_verified(rgb, aligned, verbose):
+                return aligned
+        if gauge_verified(rgb, d, verbose):
+            return d
     return None
 
 def _gauge_ring_cover(rgb, cx, cy, r, nbins=72, band=4) -> float:
     x0, y0, x1, y1 = _bounds(rgb.shape, cx, cy, int(r*1.2), extra=1)
     if x1 - x0 < 8 or y1 - y0 < 8:
         return 0.0
-    hsv = rgb_to_hsv(rgb[y0:y1, x0:x1])
-    V, S = hsv[..., 2], hsv[..., 1]
-    white = (V > .62) & (S < .40)
     # 每个方向只计一次，采样位置与原逐点的 round 一致。
     angles = [2*math.pi*i/nbins for i in range(nbins)]
     radii = [scale*r+dr for scale in (.90, .94, .98, 1.02) for dr in range(-band, band+1)]
     x = np.rint(cx-x0 + np.outer(list(map(math.cos, angles)), radii)).astype(int)
     y = np.rint(cy-y0 - np.outer(list(map(math.sin, angles)), radii)).astype(int)
-    h, w = white.shape
+    h, w = y1-y0, x1-x0
     inside = (x >= 0) & (x < w) & (y >= 0) & (y < h)
-    return float((inside & white[y.clip(0, h-1), x.clip(0, w-1)]).any(axis=1).mean())
+    # 只检查环上的采样点，亮度和饱和度仍按原 HSV 阈值判断。
+    rgb_ring = rgb[y.clip(0, h-1)+y0, x.clip(0, w-1)+x0]
+    hi = rgb_ring.max(axis=2)
+    white = (hi > .62*255) & (rgb_ring.min(axis=2) > .60*hi)
+    return float((inside & white).any(axis=1).mean())
+
+def _nssr_verified(rgb, dial):
+    # 无风时绿盘消失。白环和 m/s 的三个字形仍能区分两个游戏。
+    return L.ring_contrast(rgb, dial) >= GAUGE_RING_MIN and _unit_text(rgb, dial) is not None
 
 def gauge_verified(rgb: np.ndarray, dial: Dial, verbose: bool = False) -> bool:
+    if dial.nssr:
+        return _nssr_verified(rgb, dial)
     cover = _gauge_ring_cover(rgb, dial.cx, dial.cy, dial.r)
     if cover < GAUGE_RING_MIN:
         reason = f"白环覆盖 {cover:.2f} < {GAUGE_RING_MIN}"
     elif L.ring_contrast(rgb, dial) < .45:
         reason = "白环与面板的局部对比不足"
-    elif not _find_text_lines(rgb, dial, max_lines=1):
+    elif not _find_text_lines(rgb, dial):
         reason = f"白环覆盖 {cover:.2f} 但盘内找不到 Nm/s 那一行"
     else:
         return True
@@ -666,9 +688,18 @@ def _search_masks(rgb, hsv=None):
 
 def find_dials(rgb: np.ndarray, hsv: np.ndarray | None = None,
                verbose: bool = False, side: str | None = None, *,
-               prior_only: bool = False) -> list[Dial]:
+               prior_only: bool = False, game: str = "nss") -> list[Dial]:
+    if game == "nssr":
+        for d in prior_dials(rgb, side):
+            if _nssr_verified(rgb, d):
+                _calibrate_disc(rgb, d, verbose)
+                return [d]
+        return []
+    if game != "nss":
+        raise ValueError(game)
+    # 两款游戏都允许逐帧按预设位置找回风盘。只有整帧搜索需要限频。
     d0 = _find_dial_by_prior(rgb, verbose, side)
-    if d0 is not None and gauge_verified(rgb, d0, verbose):
+    if d0 is not None:
         _calibrate_disc(rgb, d0, verbose)
         return [d0]
     if prior_only:
@@ -748,7 +779,7 @@ def find_dials(rgb: np.ndarray, hsv: np.ndarray | None = None,
 def _calibrate_disc(rgb, dial, verbose=False) -> None:
     g = _disc_geometry(rgb, dial)
     k = _disc_k(g)
-    if k is None:
+    if k is None or (dial.nssr and abs(k - NSSR_K) > .04):
         return
     if verbose and abs(k - dial.k) > 0.005:
         print(f"[定位] 盘面实测 k={k:.3f}（原 {dial.k:.3f}） 中心=({g[0]:.0f},{g[1]:.0f})")
@@ -780,31 +811,34 @@ class ArrowReading:
     comparison: AngleComparison | None = None
     relaxed: bool = False
 
-@lru_cache(maxsize=1)
-def _arrow_templates():
+@lru_cache(maxsize=2)
+def _arrow_templates(nssr=False):
     grid = np.linspace(-.56, .56, 41, dtype=np.float32)
     x, y = (a.ravel() for a in np.meshgrid(grid, grid))
     a = np.radians(np.arange(360, dtype=np.float32)[:, None])
     along = x*np.sin(a) - y*np.cos(a)
     across = np.abs(x*np.cos(a) + y*np.sin(a))
-    shaft = np.minimum(np.minimum(along + .43, .085 - along), .10 - across)
-    head = np.minimum(along - .085, (.43 - along)*.67 - across)
+    half, shoulder, width = (.395, .005, .085) if nssr else (.43, .085, .10)
+    shaft = np.minimum(np.minimum(along + half, shoulder - along), width - across)
+    head = np.minimum(along - shoulder, (half - along)*.67 - across)
     outlines = np.clip(.5 + np.maximum(shaft, head)/.035, 0, 1)
     return x, y, outlines
 
 def _match_arrow_outline(mask, valid, dial, cx, cy, r):
     """同色背景与箭头粘连时，搜索平移量和角度，拒绝多峰结果。"""
-    x, y, outlines = _arrow_templates()
+    x, y, outlines = _arrow_templates(dial.nssr)
+    center_y, half = (.39, .395) if dial.nssr else (.42, .43)
     offsets = np.mgrid[-3:4, -3:4].reshape(2, -1) * .018
     dx = x + offsets[0, :, None]
-    dy = y*dial.k + offsets[1, :, None] - .42
+    dy = y*dial.k + offsets[1, :, None] - center_y
     xx = np.rint(cx + dx*r).astype(int)
     yy = np.rint(cy + dy*r).astype(int)
     h, w = mask.shape
     inside = (xx >= 0) & (xx < w) & (yy >= 0) & (yy < h)
     xx, yy = xx.clip(0, w-1), yy.clip(0, h-1)
     foreground = mask[yy, xx]
-    turf = dx**2 + ((dy + .20)/dial.k)**2 <= .49**2
+    turf_y, turf_r = (NSSR_DISC_Y, .54) if dial.nssr else (.20, .49)
+    turf = dx**2 + ((dy + turf_y)/dial.k)**2 <= turf_r**2
     weight = np.where(turf, 1., np.where(foreground, .04, .60)).astype(np.float32)
     weight *= inside & valid[yy, xx]
     observed = weight * foreground
@@ -819,9 +853,9 @@ def _match_arrow_outline(mask, valid, dial, cx, cy, r):
     votes = np.maximum(direction - (peak - .025), 0.)**2
     theta = float((best + delta @ votes / votes.sum()) % 360)
     shift = offsets[:, scores[best].argmax()]
-    center = np.array([dial.cx, dial.cy - .42*dial.r]) + dial.r * shift
+    center = np.array([dial.cx, dial.cy - center_y*dial.r]) + dial.r * shift
     angle = math.radians(theta)
-    radius = .43*dial.r * np.array([math.sin(angle), -dial.k*math.cos(angle)])
+    radius = half*dial.r * np.array([math.sin(angle), -dial.k*math.cos(angle)])
     return ArrowReading(phi=true_to_apparent(theta, dial.k), conf=min(peak, margin/.12),
                         source="轮廓匹配", tip=tuple(center+radius), tail=tuple(center-radius),
                         n_pixels=round(mask.sum()*(dial.r/r)**2),
@@ -959,6 +993,39 @@ def _ground_vote(points, axis):
     vote = _orient_by_width_jump(points, axis, stats)
     return (vote[0], float(vote[1]), stats) if vote else (None, 0., stats)
 
+def _nssr_vote(ground, angle, radius, *, tip_tail=False):
+    """新版肩部几乎在正中央。比较肩部两侧的平均宽度，避免尖尾投票翻转。"""
+    a = math.radians(angle)
+    axis = np.array([math.cos(a), math.sin(a)])
+    t, widths, _ = _width_profile(ground, axis)
+    length, width = float(np.ptp(t)), float(widths.max())
+    if not (.61*radius <= length <= .94*radius and .35*radius <= width <= .68*radius):
+        return None, 0., {}
+    # 避开中心两格和易受 JPEG 影响的端点。宽的一半是三角形，窄的一半是箭杆。
+    left, right = widths[5:11].mean(), widths[13:19].mean()
+    peak = float((left - right) / width)
+    end = float((widths[-2:].mean() - widths[:2].mean()) / width)
+    stats = dict(length=length, aspect=length/width, end_vote=end, peak_vote=peak)
+    if abs(peak) < .22 or (abs(end) > .12 and peak*end < 0):
+        return None, 0., stats
+    if peak > 0:
+        t, axis = -t, -axis
+    if tip_tail:
+        # 用尖端一小段的中心替代单个极值像素，减少压缩毛边带来的角度抖动。
+        tip = ground[t >= t.max() - .06*length].mean(axis=0)
+        tail = ground[t <= t.min() + .23*length].mean(axis=0)
+        axis = tip - tail
+    theta = math.degrees(math.atan2(axis[0], -axis[1])) % 360
+    return theta, min(1., abs(peak)/.4), stats
+
+def _nssr_direction(points, dial, k=None):
+    k = dial.k if k is None else k
+    ground = points / [1., k]
+    theta, conf, _ = _nssr_vote(ground, _principal_axis(ground), dial.r, tip_tail=True)
+    if theta is None:
+        return 0., {}
+    return true_to_apparent(theta, k), {"tip_tail": round(theta, 2), "conf": conf}
+
 def estimate_ground_axis(points: np.ndarray, k: float):
     if len(points) < 40 or not 0 < k <= 1 or not np.isfinite(points).all():
         return None, 0.0, {}
@@ -1005,7 +1072,10 @@ def _weighted_ground_axis(points, hsv, valid, origin: tuple, ss, dial, band: tup
     xy = weights @ (dx * dy)
     diff = weights @ (dx * dx - dy * dy)
     axis = .5 * math.degrees(math.atan2(2 * xy, diff)) % 180
-    return _ground_vote(np.column_stack((xx[strong], yy[strong])), axis)
+    ground = np.column_stack((xx[strong], yy[strong]))
+    if dial.nssr:
+        return _nssr_vote(ground, axis, dial.r)
+    return _ground_vote(ground, axis)
 
 def compare_direction(points: np.ndarray, dial: Dial, phi: float, conf: float,
                       mode: str, fallback: str = "", *, weighted=None) -> AngleComparison:
@@ -1020,7 +1090,7 @@ def compare_direction(points: np.ndarray, dial: Dial, phi: float, conf: float,
         reason = "no_axis"
     elif gap > 5.0:
         reason = "disagree"
-    elif not 0.65 <= length <= 1.20 or not 1.45 <= aspect <= 3.5:
+    elif not 0.65 <= length <= 1.20 or not (1.25 if dial.nssr else 1.45) <= aspect <= 3.5:
         reason = "shape"
     elif min(conf, axis_conf) < 0.60 or not peak or end * peak < 0:
         reason = "votes"
@@ -1048,12 +1118,12 @@ def _pick_elongated(mask, rr, min_elong=1.5, min_solid=0.0):
     return best
 
 def _arrow_region(dial, box, ss):
-    return _region_mask(dial.cx, dial.cy, dial.r, dial.k, box, ss)
+    return _region_mask(dial.cx, dial.cy, dial.r, dial.k, dial.nssr, box, ss)
 
 @lru_cache(maxsize=2)
-def _region_mask(cx, cy, radius, k, box, ss):
+def _region_mask(cx, cy, radius, k, nssr, box, ss):
     # 只缓存与盘面几何有关的只读掩膜，不保留画面或上一帧的箭头。
-    dial = Dial(KIND_GAUGE, cx, cy, radius, k)
+    dial = Dial(KIND_GAUGE, cx, cy, radius, k, nssr=nssr)
     x0, y0, x1, y1 = box
     shape = ((y1-y0)*ss, (x1-x0)*ss)
     x, y = (dial.cx-x0)*ss, (dial.cy-y0)*ss
@@ -1085,7 +1155,7 @@ def measure_arrow_generic(rgb: np.ndarray, dial: Dial, k: float | None = None,
     box = _dial_box(dial, rgb.shape)
     valid, cxs, cys, rr = _arrow_region(dial, box, ss)
     h, s, v = rgb_to_hsv(_resize_arrow(rgb, box, ss)).transpose(2, 0, 1)
-    grass = (h >= 70) & (h <= 115) & (s >= .45)
+    grass = ((h >= 95) & (h <= 150) if dial.nssr else (h >= 70) & (h <= 115)) & (s >= .45)
     strong = (s >= .60) | ((h >= 300) & (h <= 345) & (s >= .40))
     generic = valid & strong & (v >= .45) & ~grass
     if _background_overlap(generic, cxs, cys, dial.r*ss, dial.k):
@@ -1095,10 +1165,13 @@ def measure_arrow_generic(rgb: np.ndarray, dial: Dial, k: float | None = None,
         return None
     P = P/ss + box[:2]
     k = dial.k if k is None else k
-    theta, samples = estimate_direction_ground(P, k)
+    if dial.nssr:
+        phi, samples = _nssr_direction(P, dial, k)
+    else:
+        theta, samples = estimate_direction_ground(P, k)
+        phi = true_to_apparent(theta, k)
     if not samples:
         return None
-    phi = true_to_apparent(theta, k)
     return ArrowReading(phi, float(samples.get("conf", 1.)), samples, round(len(P)/ss**2),
                         *_tip_tail_points(P, phi), source="通用掩膜")
 
@@ -1112,6 +1185,8 @@ def measure_arrow(rgb: np.ndarray, hsv: np.ndarray, dial: Dial,
         return None
     ss = max(1, int(supersample or 4))
     valid, cxs, cys, rr = _arrow_region(dial, box, ss)
+    if dial.nssr:
+        band = _NSSR_MASKS.get(band, band)
     if band is not None:
         # 只对盘内区域转换 HSV。点集仍以原图像素坐标返回。
         ys = np.flatnonzero(valid.any(axis=1))
@@ -1173,7 +1248,10 @@ def measure_arrow(rgb: np.ndarray, hsv: np.ndarray, dial: Dial,
             P_top = pick(topf)
             if P_top is not None and len(P_top) >= 60:
                 points, src = P_top, "顶面"
-        phi, samples = estimate_direction(points)
+        if dial.nssr:
+            phi, samples = _nssr_direction(points, dial)
+        else:
+            phi, samples = estimate_direction(points)
         if samples:
             break
     else:
@@ -1207,45 +1285,87 @@ def _column_runs(mask) -> list[tuple[int, int]]:
     edges = np.flatnonzero(np.diff(mask.any(axis=0), prepend=False, append=False))
     return list(zip(edges[::2].tolist(), edges[1::2].tolist()))
 
-def _find_text_lines(rgb, dial, max_lines=3) -> list[tuple[int, int, int, int]]:
-    img_h, img_w = rgb.shape[:2]
-    r = dial.r
-    x0, x1 = int(max(dial.cx - 1.15*r, 0)), int(min(dial.cx + 1.15*r, img_w))
-    y0 = int(max(dial.cy + 0.10 * r, 0))
-    y1 = int(min(dial.cy + 1.05 * r, img_h))
-    if x1 - x0 < 20 or y1 - y0 < 12:
-        return []
-    hsv = rgb_to_hsv(rgb[y0:y1, x0:x1])
-    m = _open_mask((hsv[..., 2] > 0.55) & (hsv[..., 1] < 0.45))
-    min_area = max(8, int(0.0035 * r * r))
-    ccx, ccy = dial.cx - x0, dial.cy - y0
-    comps = [c for c in label_components(m, keep_pixels=False, min_area=min_area)
-             if 0.10 * r <= c.h <= 0.75 * r and c.w >= 2
-             and 0.12 <= c.w / float(c.h) <= 2.8
-             and math.hypot(c.cx - ccx, c.cy - ccy) <= 0.85 * r]
-    lines = []
-    for c in sorted(comps, key=lambda c: c.cy):
-        for ln in lines:
-            yc = sum(z.cy for z in ln) / len(ln)
-            if abs(c.cy - yc) < 0.6 * max(c.h, 6):
-                ln.append(c)
-                break
-        else:
-            lines.append([c])
-    lines = [ln for ln in lines
-             if len(ln) >= 2 or ln[0].w >= .35*r]
-    lines.sort(key=lambda ln: -sum(z.area for z in ln))
-    boxes = []
-    for line in lines[:max_lines]:
-        X0, Y0, X1, Y1 = _extent(line)
-        anchor = max(line, key=lambda c: c.area)
-        pad = max(4, int(0.12 * anchor.h))
-        box = (max(X0 + x0 - pad, 0), max(Y0 + y0 - pad, 0),
-               min(X1 + x0 + pad, img_w), min(Y1 + y0 + pad, img_h))
-        bh = box[3] - box[1]
-        if 0.18 * r <= bh <= 0.50 * r:
-            boxes.append(box)
-    return boxes
+def _unit_text(rgb, dial):
+    """固定画布上验证 m/s。即使数字被遮住也能用箭头提供色档。"""
+    sample = L.label_strip(rgb, dial)
+    if sample is None:
+        return None
+    strip, (left, top, _, _), s = sample
+    if not dial.nssr:
+        # NSS 的外环会擦过裁片边缘，只保留面板内部。按文字亮度适配录制增益。
+        y, x = np.ogrid[:50, :150]
+        # 标准文字行上方可能透出高亮天空，不能让它把 m、斜杠和 s 连起来。
+        strip[:7] = 0
+        strip[(x-84)**2 + (y+34)**2 > (.91*L.NSS_RADIUS)**2] = 0
+    peak = float(strip.max())
+    levels = (110,) if dial.nssr else (.72*peak, .80*peak)
+    for level in levels:
+        mask = strip > level
+        runs = [(a, b) for a, b in _column_runs(mask) if b-a >= 3]
+        if len(runs) < 3:
+            continue
+        (mx, end), (slash, stop), (sx, right) = runs[-3:]
+        if not (60 <= mx <= 81 and 19 <= end-mx <= 27 and 12 <= stop-slash <= 20
+                and 12 <= right-sx <= 20 and 56 <= right-mx <= 64):
+            continue
+        y = np.flatnonzero(mask[:, slash:stop].any(axis=1))
+        offset = 15 if dial.nssr else 11
+        if abs(y[0] - offset) > 4 or not 23 <= y[-1]-y[0] <= 30:
+            continue
+        if not dial.nssr:
+            # 以斜杠中线为基准，固定保留两位数字的完整宽度。
+            x0 = mx-L.NUMBER-2
+            y0 = (int(y[0])+int(y[-1])+1-L.HEIGHT)//2
+            box = (left+round(x0*s), top+round(y0*s),
+                   left+round((x0+L.NUMBER+L.UNIT)*s), top+round((y0+L.HEIGHT)*s))
+            return strip, runs[:-3], mx, box
+        box = (left + round((mx-L.NUMBER-2)*s), top + round((int(y[0])-3)*s),
+               left + round((right+2)*s), top + round((int(y[-1])+4)*s))
+        return strip, runs[:-3], mx, box
+    return None
+
+def _nssr_glyph(strip, a, b):
+    # 密集的 8 在单字裁切框内白色占多数，沿用整行的阈值，避免把笔画当背景。
+    sub = strip[:, a:b] > 110
+    rows = np.flatnonzero(sub.sum(axis=1) >= 2)
+    if len(rows) < 21 or not 8 <= b-a <= 25:
+        return None
+    sub = sub[rows[0]:rows[-1]+1]
+    im = Image.fromarray(sub.astype(np.uint8)*255).resize(_GLYPH_SIZE, Image.BILINEAR)
+    return (np.asarray(im) > 110).astype(np.float32)
+
+def _nssr_speed(rgb, dial, state, allow, best_effort, res):
+    text = _unit_text(rgb, dial)
+    if text is None or not state.nssr:
+        return res
+    strip, runs, mx, box = text
+    res["box"] = list(box)
+    # 数字和单位作为整体居中。m 移到右边时，不能把残留的个位当成完整风速。
+    if len(runs) not in (1, 2) or (len(runs) == 1 and mx >= 71):
+        return res
+    digits, conf, ambiguous = "", 1., False
+    for a, b in runs:
+        g = _nssr_glyph(strip, a, b)
+        if g is None:
+            return res
+        _, score, digit, margin, uncertain = _cached_rank(g, state, nssr=True)
+        if uncertain or score < .72:
+            return res
+        ambiguous |= score < .82 or margin < .05
+        conf = min(conf, float(score))
+        digits += digit
+    if not digits or (len(runs) == 2 and digits[0] != "1"):
+        return res
+    value = int(digits)
+    if not allow(value):
+        res["reject"] = dict(value=value, conf=conf, box=res["box"])
+    elif not ambiguous or (best_effort and value > 0):
+        res.update(value=value, raw="tpl:" + digits, conf=conf, ok=True, weak=ambiguous)
+    return res
+
+def _find_text_lines(rgb, dial, max_lines=1) -> list[tuple[int, int, int, int]]:
+    text = _unit_text(rgb, dial)
+    return [text[-1]] if text is not None and max_lines > 0 else []
 
 def ocr_speed(rgb: np.ndarray, dial: Dial, state: OcrState | None = None,
               allow=None, best_effort: bool = False,
@@ -1253,12 +1373,18 @@ def ocr_speed(rgb: np.ndarray, dial: Dial, state: OcrState | None = None,
     state = state or _DEFAULT_OCR
     ok_val = allow or (lambda v: 0 <= v <= MAX_WIND)
     res = dict(value=None, raw="", conf=0.0, box=None, ok=False, reject=None)
+    if dial.nssr:
+        return _nssr_speed(rgb, dial, state, ok_val, best_effort, res)
     for roi in (boxes if boxes is not None else _find_text_lines(rgb, dial)):
         x0, y0, x1, y1 = roi
         res["box"] = [x0, y0, x1, y1]
         crop = Image.fromarray(rgb[y0:y1, x0:x1])
         if normalize_label and crop.height < L.HEIGHT:
             crop = crop.resize((L.NUMBER + L.UNIT, L.HEIGHT), Image.Resampling.BICUBIC)
+        elif crop.height < L.HEIGHT * .8:
+            # 低分辨率下先恢复数字行高度，再二值化，以免细笔画粘连或被消掉。
+            width = max(1, round(crop.width * L.HEIGHT / crop.height))
+            crop = crop.resize((width, L.HEIGHT), Image.Resampling.BICUBIC)
         tm = match_glyphs(crop, state=state, accept=ok_val, best_effort=best_effort)
         if tm is None:
             bad = match_glyphs(crop, state=state)
@@ -1346,9 +1472,13 @@ def load_glyph_bank(path: str, state: OcrState | None = None) -> int:
     state.glyph_ranks.clear()
     try:
         with np.load(path, allow_pickle=False) as z:
-            state.bank = {k: list(z[k]) for k in z.files}
+            state.bank = {k: list(z[k]) for k in z.files if k.isdigit()}
+            state.nssr = {k[5:]: list(z[k]) for k in z.files if k.startswith("nssr_")}
+            if not state.nssr and set(z.files) == set("0123456789") and all(
+                    z[k].shape == (1, 48, 32) for k in z.files):
+                state.nssr = state.bank
     except Exception:
-        state.bank = {}
+        state.bank, state.nssr = {}, {}
     return sum(len(v) for v in state.bank.values())
 
 def glyph_bank_digits(state: OcrState | None = None) -> str:
@@ -1375,7 +1505,15 @@ def _glyph_windows(crop, max_digits=2, two_start=3, one_start=2, mask=None):
     if m.sum() < 20:
         return []
     out = []
-    for rs in _run_variants(m, _column_runs(m)):
+    runs = _column_runs(m)
+    # NSS 完整单位有三列，斜杠最高，m 最宽。排除单位后再尝试切分数字。
+    if len(runs) in (4, 5):
+        (a, b), (c, d), (e, f) = runs[-3:]
+        height = m[:, c:d].any(axis=1).sum()
+        if (b-a > max(d-c, f-e) and 1.9*height <= f-a <= 2.7*height
+                and max(m[:, a:b].any(axis=1).sum(), m[:, e:f].any(axis=1).sum()) < .9*height):
+            runs = runs[:-3]
+    for rs in _run_variants(m, runs):
         for n, cap in ((min(max_digits, 2), two_start), (1, one_start)):
             for i in range(min(len(rs), cap)-n+1):
                 win = rs[i:i+n]
@@ -1407,13 +1545,22 @@ def _rank_glyph(g, bank):
         (raw_best[1] in {"5", "6", "8"} and raw_best[1] != digit))
     return {d: s for s, d, _ in ranked}, best, digit, margin, uncertain
 
+def _cached_rank(g, state, *, nssr=False):
+    # 只复用相同游戏、相同二值字形的模板排名，颜色和箭头仍逐帧核对。
+    key = nssr, g.tobytes()
+    ranks = state.glyph_ranks
+    if key not in ranks:
+        if len(ranks) >= 64:
+            ranks.pop(next(iter(ranks)))
+        ranks[key] = _rank_glyph(g, state.nssr if nssr else state.bank)
+    return ranks[key]
+
 def match_glyphs(crop: Image.Image,
                  state: OcrState | None = None,
                  accept=None,
                  best_effort: bool = False) -> tuple[str, float] | None:
     state = state if state is not None and state.bank else _DEFAULT_OCR
-    bank = state.bank
-    if not bank:
+    if not state.bank:
         return None
     m = _clean_white_mask(_bin_white(crop))
     band = _line_band(m)
@@ -1422,16 +1569,7 @@ def match_glyphs(crop: Image.Image,
     @lru_cache(None)
     def rank(a, b):
         g = _glyph_norm(crop.crop((a, 0, b, crop.height)), band)
-        if g is None:
-            return None
-        # 仅复用完全相同的归一化二值字形，切字、颜色核对和整值校验仍逐帧执行。
-        key = g.tobytes()
-        ranks = state.glyph_ranks
-        if key not in ranks:
-            if len(ranks) >= 64:
-                ranks.pop(next(iter(ranks)))
-            ranks[key] = _rank_glyph(g, bank)
-        return ranks[key]
+        return None if g is None else _cached_rank(g, state)
 
     for win in _glyph_windows(crop, mask=m):
         out, worst, parts = "", 1.0, []
@@ -1579,18 +1717,24 @@ def read_wind(rgb: np.ndarray, dial: Dial, *, speed: float | None = None,
         return result, False
 
     if speed is None and do_ocr:
-        boxes = [label.box] if label else _find_text_lines(rgb, dial)
         strict = detect_arrow_band(rgb, dial)
         hint = strict or detect_arrow_band(rgb, dial, min_px=60, relax=.30)
-        if label is not None:
-            glyph = ocr_speed(rgb, dial, state=ocr_state, boxes=boxes, normalize_label=True)
-            fr.ocr = _combine_label(label, glyph, strict)
+        if label is not None or dial.nssr:
+            # NSSR 只切一次完整数字。颜色独立核对，不能用它改写切字结果。
+            boxes = [label.box] if label else None
+            glyph = ocr_speed(rgb, dial, state=ocr_state, boxes=boxes, normalize_label=True,
+                              best_effort=label is None and strict is not None)
+            fr.ocr = _combine_label(label, glyph, strict) if label else glyph
             speed = fr.ocr["value"]
             if speed is not None:
                 weak = fr.ocr["weak"]
                 fr.cands.append([speed, fr.ocr["conf"], not weak, band_name(hint)])
+                if strict and wind_color(speed) != strict:
+                    fr.ocr.update(value=None, ok=False, reason="band_conflict")
+                    speed, weak = None, False
         else:
             # 其他色档只提供诊断候选，不能锁定。
+            boxes = _find_text_lines(rgb, dial)
             for color in ([strict, None] if strict else [None]):
                 result, weak = try_speed(color)
                 speed = result.get("value")

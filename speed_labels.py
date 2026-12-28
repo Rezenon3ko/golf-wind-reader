@@ -1,4 +1,4 @@
-"""基于白环对比度和 m/s 锚点的整值匹配。坐标以风盘半径 115.2 px 为基准。"""
+"""基于白环对比度和 m/s 锚点的整值匹配。"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -12,6 +12,9 @@ from PIL import Image
 VERSION = 1
 HEIGHT, NUMBER, UNIT = 34, 52, 66
 UNIT_MIN, SCORE_MIN, GAP_MIN = 0.70, 0.72, 0.04
+# NSSR 的字比 NSS 大，缩到相同的模板画布后，白环半径相应变小。
+NSSR_RADIUS = 100.
+NSS_RADIUS = 115.2
 
 @dataclass(frozen=True)
 class Bank:
@@ -19,6 +22,7 @@ class Bank:
     unit: np.ndarray
     synthetic: np.ndarray
     spacing: dict[int, np.ndarray]
+    nssr: Bank | None = None
 
 @dataclass(frozen=True)
 class Match:
@@ -37,7 +41,7 @@ def normalize(a):
     z -= z.mean(axis=(-2, -1), keepdims=True)
     return z / np.maximum(np.linalg.norm(z, axis=(-2, -1), keepdims=True), 1e-6)
 
-def make_bank(digits, unit, synthetic):
+def make_bank(digits, unit, synthetic, nssr=None):
     # 数字 1 比其它字窄。合成双位数按实际墨迹边界留白，多个字距归入同一值。
     spacing = {}
     one = digits[1]
@@ -59,20 +63,24 @@ def make_bank(digits, unit, synthetic):
                 variants.append(variant)
         if variants:
             spacing[int(n)] = normalize(np.stack(variants))
-    return Bank(normalize(digits), normalize(unit), synthetic, spacing)
+    return Bank(normalize(digits), normalize(unit), synthetic, spacing, nssr)
+
+def _load_bank(z, prefix="", nssr=None):
+    digits, unit, syn = (z[prefix + k] for k in ("digits", "unit", "synthetic"))
+    if (digits.shape != (16, HEIGHT, NUMBER) or unit.shape != (HEIGHT, UNIT)
+            or syn.shape != (16,) or syn.dtype != bool or syn[:10].any()
+            or digits.dtype != np.uint8 or unit.dtype != np.uint8
+            or np.any(digits.std(axis=(1, 2)) < 1) or unit.std() < 1):
+        raise ValueError("整值模板格式错误")
+    return make_bank(digits, unit, syn, nssr)
 
 def load(path: Path) -> Bank | None:
     try:
         with np.load(path, allow_pickle=False) as z:
             if z["version"].item() != VERSION:
                 return None
-            digits, unit, syn = z["digits"], z["unit"], z["synthetic"]
-            if (digits.shape != (16, HEIGHT, NUMBER) or unit.shape != (HEIGHT, UNIT)
-                    or syn.shape != (16,) or syn.dtype != bool or syn[:10].any()
-                    or digits.dtype != np.uint8 or unit.dtype != np.uint8
-                    or np.any(digits.std(axis=(1, 2)) < 1) or unit.std() < 1):
-                return None
-            return make_bank(digits, unit, syn)
+            extra = _load_bank(z, "nssr_") if "nssr_digits" in z else None
+            return _load_bank(z, nssr=extra)
     except (OSError, ValueError, KeyError, EOFError, BadZipFile, TypeError):
         return None
 
@@ -123,8 +131,8 @@ def _unit_map(strip, unit):
     norm = np.sqrt(np.maximum(sums(a*a) - sums(a)**2 / unit.size, 1))
     return np.clip(corr / norm, -1, 1)
 
-def _match_at_scale(rgb, dial, bank, ring, scale):
-    s = dial.r / 115.2 * scale
+def label_strip(rgb, dial, scale=1.):
+    s = dial.r / (NSSR_RADIUS if dial.nssr else NSS_RADIUS) * scale
     left, top = round(dial.cx - 84*s), round(dial.cy + 34*s)
     right, bottom = round(dial.cx + 66*s), round(dial.cy + 84*s)
     h, w = rgb.shape[:2]
@@ -133,6 +141,19 @@ def _match_at_scale(rgb, dial, bank, ring, scale):
     crop = Image.fromarray(rgb[top:bottom, left:right])
     strip = np.asarray(crop.resize((150, 50), Image.Resampling.BICUBIC),
                        dtype=np.float32).min(axis=2)
+    if dial.nssr:
+        # 去掉半透明盘面透出的树和天空，保留浅色文字的抗锯齿边缘。
+        y, x = np.ogrid[:50, :150]
+        strip[(x-84)**2 + (y+34)**2 > (.93*NSSR_RADIUS)**2] = 0
+        white = max(float(np.percentile(strip, 95)), 100.)
+        strip = np.clip((strip / white - .45) * 510, 0, 255)
+    return strip, (left, top, right, bottom), s
+
+def _match_at_scale(rgb, dial, bank, ring, scale):
+    sample = label_strip(rgb, dial, scale)
+    if sample is None:
+        return None
+    strip, (left, top, right, bottom), s = sample
     units = _unit_map(strip, bank.unit)
     y, x = np.unravel_index(units.argmax(), units.shape)
     unit = float(units[y, x])
@@ -152,8 +173,9 @@ def _match_at_scale(rgb, dial, bank, ring, scale):
             alt = np.einsum("ijk,ljk->il", patches, variants).max()
             scores[value] = max(scores[value], alt)
     second, first = map(int, np.argsort(scores)[-2:])
-    score, gap = float(scores[first]), float(scores[first]-scores[second])
-    extra = first < 10 and leading
+    score, gap = min(1., float(scores[first])), float(scores[first]-scores[second])
+    # NSSR 的 m 相对盘心右移时，十位可能被遮住。仍按双位数处理。
+    extra = first < 10 and (leading or (dial.nssr and x >= 17))
     reason = ("leading_ink" if extra else "low_score" if score < SCORE_MIN
               else "small_gap" if gap < GAP_MIN else "")
     box = (left + round(int(x)*s), top + round(int(y)*s),
@@ -167,6 +189,10 @@ def inspect(rgb, dial, bank: Bank) -> Match | None:
     ring = ring_contrast(rgb, dial)
     if ring < 0.75:
         return None
+    if dial.nssr:
+        if bank.nssr is None:
+            return None
+        bank = bank.nssr
     best = _match_at_scale(rgb, dial, bank, ring, 1.0)
     if best is None or best.unit < 0.86:
         for scale in (0.96, 1.04):

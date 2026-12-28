@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""NSS 高尔夫悬浮窗。识别线程通过队列向 Tk 主线程发送状态、读数和风速候选。"""
+"""NSS 高尔夫置顶读数窗口。识别线程通过队列向 Tk 主线程发送状态、读数和风速候选。"""
 from __future__ import annotations
 
 import argparse
@@ -56,16 +56,16 @@ def _migrate_old_artifacts():
 BG, FG, DIM, ERR = "#15171c", "#f2f4f7", "#8b93a1", "#ff6b6b"
 ENT_BG, BTN_BG = "#0e1014", "#232833"
 WARN, ACCENT = "#ffd166", "#7fd1ff"
-PICK_SIZE, PICK_PAD, PICK_PER_ROW = 16, 8, 5
-PICK_BTN_PADX, PICK_BTN_PADY = 7, 2
-PAD, GAP = 0, 10
+RULE = "#343944"
+PICK_PER_ROW = 5
 ARROWS8 = "↑↗→↘↓↙←↖"
 LAT_ARROW = {"向右": "→", "向左": "←"}
 LON_ARROW = {"顺风": "↑", "逆风": "↓"}
 SPEED_COLORS = ((5, "#2fd6e8"), (10, "#ffd23f"), (15, "#ff6ec7"))
+NSSR_COLORS = ((5, "#36e5f5"), (10, "#cbf32e"), (15, "#ff62c5"))
 
-def speed_color(speed: float) -> str:
-    for top, col in SPEED_COLORS:
+def speed_color(speed: float, game=None) -> str:
+    for top, col in (NSSR_COLORS if game == "nssr" else SPEED_COLORS):
         if speed <= top:
             return col if speed > 0 else DIM
     return FG
@@ -88,25 +88,19 @@ def ui_font(size: int, bold: bool = True):
     family = "PingFang SC" if sys.platform == "darwin" else "Microsoft YaHei"
     return (family, size, "bold" if bold else "normal")
 
-HEAD_SIZE = 24
-ERROR_SIZE = HEAD_SIZE - 6
-ERR_MIN_SIZE = 12
 MIN_SCALE, MAX_SCALE = .5, 4.
 ALPHA_MIN = 0.05
 SCALE_STEP = 1.1
 LOCK_MARK = "※"
-SAMPLES = (("→  15 m/s", "+179.9°", "→ 13.55", "↑ 13.55"),
-           ("→  11-15 m/s", "+179.9°", "", ""),
-           ("→  15 m/s " + LOCK_MARK, "+179.9°", "→ 13.55", "↑ 13.55"),
-           ("·  0 m/s（无风）", "", "", ""))
 
 class Reader(threading.Thread):
     _DUMPS = 0
 
-    def __init__(self, out: deque, stop: threading.Event):
+    def __init__(self, out: deque, stop: threading.Event, game: str):
         super().__init__(daemon=True)
         self.out, self.stop = out, stop
         self.rec = None
+        self.game = game
         self._last_msg, self._last_msg_t = "", 0.0
         self.last_ok = None
         self.bad = 0
@@ -125,8 +119,8 @@ class Reader(threading.Thread):
             if src is None:
                 try:
                     if self.rec is None:
-                        self.rec = O.Recognizer(SimpleNamespace(verbose=False))
-                        self._log(f"识别模式 {self.rec.mode} 测角模式 {self.rec.angle_mode}")
+                        self.rec = O.Recognizer(SimpleNamespace(verbose=False, game=self.game))
+                        self._log(f"游戏 {O.GAMES[self.game]} 识别模式 {self.rec.mode} 测角模式 {self.rec.angle_mode}")
                     src = O.make_source()
                     self.beat_start, self.beat_count, self.next_beat = None, 0, 0.
                     backoff = 3.
@@ -304,7 +298,7 @@ class Reader(threading.Thread):
             if dial is not None:
                 bounds = O.W._dial_box(dial, rgb.shape)
                 im.crop(bounds).save(base + "-dial.png")
-                meta = {key: st.get(key) for key in ("reader_mode", "speed", "raw_speed",
+                meta = {key: st.get(key) for key in ("game", "reader_mode", "speed", "raw_speed",
                         "raw_theta", "read_mode", "band_source", "speed_locked", "ocr")}
                 arrow = st.get("arrow")
                 if arrow is not None:
@@ -359,79 +353,139 @@ class Reader(threading.Thread):
                 path.unlink()
                 total -= size
 
+def _position_window(win, x=None, y=120):
+    """启动时两扇窗口都靠右上角，按各自实际宽度留出相同的右边距。"""
+    win.update_idletasks()
+    w, h = win.winfo_reqwidth(), win.winfo_reqheight()
+    sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+    if x is None:
+        x = sw - w - 40
+    x = max(0, min(x, sw - w - 12))
+    y = max(0, min(y, sh - h - 56))
+    win.geometry(f"+{x}+{y}")
+
+
+def choose_game(root):
+    """选定前不启动取帧线程。关闭窗口或按 Esc 取消启动。"""
+    choice = None
+    win = tk.Toplevel(root)
+    win.withdraw()
+    win.title("风向识别")
+    win.resizable(False, False)
+    win.configure(bg=BG, padx=24, pady=20)
+
+    def select(game):
+        nonlocal choice
+        choice = game
+        win.destroy()
+
+    tk.Label(win, text="选择游戏", font=ui_font(17), bg=BG, fg=FG).grid(
+        row=0, columnspan=2, pady=(0, 14))
+    for i, (key, name) in enumerate(O.GAMES.items()):
+        button = tk.Button(win, text=name, font=ui_font(15), width=9, pady=6,
+                           command=lambda game=key: select(game))
+        button.grid(row=1, column=i, padx=6, sticky="ew")
+        win.bind(str(i + 1), lambda event, game=key: select(game))
+    tk.Label(win, text="按 1 选 NSS  ·  按 2 选 NSSR  ·  Esc 退出",
+             font=ui_font(11, False), bg=BG, fg=DIM).grid(row=2, columnspan=2, pady=(14, 0))
+    win.bind("<Escape>", lambda event: win.destroy())
+    _position_window(win)
+    win.deiconify()
+    win.focus_set()
+    root.wait_window(win)
+    return choice
+
+
 class Overlay:
     COEF_DIGITS = 4
 
-    def __init__(self, args):
+    def __init__(self, args, root):
         # 界面只显示最新状态，拖动窗口或打开菜单时也不积压旧读数。
         self.q = deque(maxlen=1)
         self.stop = threading.Event()
-        self.ok = False
         self._render_err, self._render_err_t = "", 0.0
-        self.root = tk.Tk()
-        self.root.title("风向")
-        self.root.overrideredirect(True)
-        self.root.attributes("-topmost", True)
-        with suppress(Exception):
-            self.root.attributes("-alpha", max(ALPHA_MIN, min(1.0, float(args.alpha))))
-        self.root.configure(bg=BG)
-        self.font = self._font_at(HEAD_SIZE)
+        self.root = root
+        self.reader = Reader(self.q, self.stop, args.game)
+        root.title(f"风向识别 · {O.GAMES[args.game]}")
+        root.resizable(False, False)
+        root.configure(bg=BG)
+        root.attributes("-topmost", True)
+        with suppress(tk.TclError):
+            root.attributes("-alpha", args.alpha)
+        root.protocol("WM_DELETE_WINDOW", self.quit)
+        if sys.platform == "darwin":
+            root.bind("<Command-w>", lambda e: self.quit())
+            root.createcommand("tk::mac::Quit", self.quit)
 
-        def row(pady):
-            frame = tk.Frame(self.root, bg=BG)
-            frame.pack(padx=PAD, pady=pady)
-            return frame
+        def label(parent, text="", color=FG):
+            return tk.Label(parent, text=text, bg=BG, fg=color, padx=0, pady=0, bd=0)
 
-        def label(frame, text="", color=DIM, gap=GAP):
-            widget = tk.Label(frame, text=text, font=self.font, bg=BG, fg=color)
-            widget.pack(side="left", padx=(gap, 0))
-            return widget
-
-        self.head, self.row, self.calc = row((6, 0)), row((0, 8)), row((0, 8))
-        self.l_wind, self.l_ang = label(self.head, "·  --", FG, 0), label(self.head, color=FG)
-        self.l_lat, self.l_lon = label(self.row, gap=0), label(self.row)
-        self.l_mul = label(self.calc, "*", gap=0)
-        self.coef = tk.StringVar(value="1")
-        self.ent = tk.Entry(self.calc, textvariable=self.coef, width=4, justify="center",
-                            font=self.font, bg=ENT_BG, fg=FG, insertbackground=FG,
-                            relief="flat", bd=0, highlightthickness=0,
-                            validate="key",
-                            validatecommand=(self.root.register(self._coef_ok), "%P"))
-        self.ent.pack(side="left", padx=(GAP, 0))
-        self.l_eq, self.l_prod = label(self.calc, "="), label(self.calc, "—")
+        self.table = tk.Frame(root, bg=BG)
+        self.table.pack()
+        self.captions, self.values = [], []
+        for i, title in enumerate(("风速", "夹角", "横向风", "纵向风")):
+            row, col = divmod(i, 2)
+            caption = label(self.table, title, DIM)
+            value = label(self.table, "—")
+            caption.grid(row=2*row, column=col)
+            value.grid(row=2*row + 1, column=col, sticky="ew")
+            self.captions.append(caption)
+            self.values.append(value)
+        self.l_wind, self.l_ang, self.l_lat, self.l_lon = self.values
+        self.status = label(self.table)
+        self.status.configure(justify="center")
+        self.rule = tk.Frame(root, bg=RULE, height=1)
+        self.rule.pack(fill="x")
+        self.calc = tk.Frame(root, bg=BG)
+        self.calc.pack()
+        self.l_mul = label(self.calc, "横向风 ×", DIM)
+        self.coef = tk.StringVar(root, value="1")
+        self.ent = tk.Entry(self.calc, textvariable=self.coef, width=self.COEF_DIGITS,
+                            justify="center", bg=ENT_BG, fg=FG, insertbackground=FG,
+                            relief="flat", bd=0, highlightthickness=1,
+                            highlightbackground=RULE, highlightcolor=ACCENT,
+                            validate="key", validatecommand=(root.register(self._coef_ok), "%P"))
+        self.l_eq, self.l_prod = label(self.calc, "=", DIM), label(self.calc, "—", DIM)
+        self.coef_preview = label(self.ent)
+        self.coef_preview.configure(bg=ENT_BG, cursor="xterm")
+        self.coef_preview.bind("<Button-1>", self._edit_coef)
         self.lat_now: float | None = None
-        self.coef.trace_add("write", lambda *_: self._calc())
-        self.ent.bind("<Button-1>", self._focus_ent)
-        self.ent.bind("<FocusIn>", lambda e: self.ent.selection_range(0, "end"))
-        self.ent.bind("<Return>", lambda e: self.root.focus_set())
-        # 用最宽的样例定初始尺寸，锁定标记和区间切换不会让窗口跳动。
-        self.win_w, self.win_h = 200, 60
-        self.lines = self.head, self.row, self.calc
-        labs = self.l_wind, self.l_ang, self.l_lat, self.l_lon
-        self.labels = (*labs, self.l_mul, self.l_eq, self.l_prod)
-        for sample in SAMPLES:
-            for lab, txt in zip(labs, sample):
-                lab.config(text=txt)
-            self.root.update_idletasks()
-            width = max(row.winfo_reqwidth() for row in self.lines) + 2*PAD
-            self.win_w = max(self.win_w, width)
-            self.win_h = max(self.win_h, self.root.winfo_reqheight())
-        self.cur_w, self.cur_h = self.base_w, self.base_h = self.win_w, self.win_h
-        self.scale, self.pad, self.gap = 1., PAD, GAP
-        for lab in labs:
-            lab.config(text="·  --" if lab is self.l_wind else "")
+        self.coef.trace_add("write", lambda *_: self._coef_changed())
+        self.ent.bind("<FocusIn>", self._edit_coef)
+        self.ent.bind("<FocusOut>", self._show_coef)
+        self.ent.bind("<Return>", lambda e: root.focus_set())
+        self._coef_changed()
+        self._show_coef()
+
+        # 候选嵌入读数窗口，移动、最小化和关闭时随主窗口一起处理。
+        self.pick = tk.Frame(root, bg=BG)
+        self._pick_title = label(self.pick, color=WARN)
+        self._pick_title.pack()
+        self._pick_body = tk.Frame(self.pick, bg=BG)
+        self._pick_body.pack()
+        self._pick_key = None
+        self.grips = {}
+        for side, mark, corner, cursors in (
+                (-1, "◣", "sw", ("size_ne_sw", "bottom_left_corner")),
+                (1, "◢", "se", ("size_nw_se", "bottom_right_corner"))):
+            grip = tk.Label(root, text=mark, bg=BG, fg=DIM, bd=0, padx=2, pady=1)
+            for cursor in (*cursors, "sizing"):
+                with suppress(tk.TclError):
+                    grip.config(cursor=cursor)
+                    break
+            grip.place(relx=0 if side < 0 else 1, rely=1, anchor=corner)
+            self.grips[grip] = side
         self._dx = self._dy = self._grip_from = None
-        widgets = (self.root, *self.lines, *self.labels)
-        for w in widgets:
-            w.bind("<Button-1>", self._press)
-            w.bind("<B1-Motion>", self._drag)
-            for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
-                w.bind(seq, self._wheel)
-        for w in (*widgets, self.ent):
-            for seq in ("<Button-3>", "<Button-2>"):
-                w.bind(seq, self._popup)
-        self.menu = tk.Menu(self.root, tearoff=0)
-        self.menu.add_command(label=f"NSS风向识别 v{APP_VERSION}", state="disabled")
+        # 顶层绑定也会收到子控件的事件，每次滚动、拖动只处理一次。
+        root.bind("<Button-1>", self._press)
+        root.bind("<B1-Motion>", self._drag)
+        root.bind("<ButtonRelease-1>", self._release)
+        for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            root.bind(seq, self._wheel)
+        for seq in ("<Button-3>", "<Button-2>"):
+            root.bind(seq, self._popup)
+        self.menu = tk.Menu(root, tearoff=0)
+        self.menu.add_command(label=f"风向识别 v{APP_VERSION} · {O.GAMES[args.game]}", state="disabled")
         self.menu.add_separator()
         self.menu.add_command(label="放大", command=lambda: self._zoom(SCALE_STEP))
         self.menu.add_command(label="缩小", command=lambda: self._zoom(1.0 / SCALE_STEP))
@@ -440,58 +494,81 @@ class Overlay:
         self.menu.add_command(label="退出", command=self.quit)
         self._menu_at = None
         self._quitting = False
-        self.grip = tk.Label(self.root, text="◣", font=self._font_at(10), bg=BG, fg=DIM)
-        for cur in ("size_ne_sw", "bottom_left_corner", "sizing"):
-            try:
-                self.grip.config(cursor=cur)
-                break
-            except Exception:
-                continue
-        self.grip.place(x=0, rely=1.0, anchor="sw")
-        for w in (self.root, self.grip):
-            w.bind("<ButtonRelease-1>", self._release)
-        sw, sh = self._screen()
-        self._position(self.win_w, sw-self.win_w-40, min(120, sh-self.win_h))
-        self.pick = self._pick_key = None
-        self._alpha = args.alpha
-        self.reader = Reader(self.q, self.stop)
+        self.scale = 1.
+        self._layout()
+        self._status("正在连接 OBS…", DIM)
+        _position_window(root)
+        root.deiconify()
         self.reader.start()
-        self.root.after(POLL_MS, self._poll)
+        root.after(POLL_MS, self._poll)
 
-    def _screen(self):
-        return self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+    def _layout(self):
+        # 按最宽的有效读数预留空间。位数、锁定标志和提示变化时，窗口和输入框保持原位。
+        s = self.scale
 
-    def _position(self, width, x, y):
-        self.cur_w, self.cur_h = width, self.win_h
-        self.root.geometry(f"{width}x{self.cur_h}+{max(0, x)}+{max(0, y)}")
+        def px(n):
+            return max(1, round(n*s))
+
+        small = self._font_at(max(9, px(12)), False)
+        self.font = self._font_at(px(21))
+        number = self._font_at(px(18))
+        col = max(px(148), *(self.font.measure(t) + px(10) for t in
+                              ("↘  11-15 m/s", "↘  15 m/s " + LOCK_MARK, "+180.0°")))
+        self.table.pack_configure(padx=px(14), pady=px(14))
+        for i in (0, 1):
+            self.table.columnconfigure(i, minsize=col)
+        for i, (caption, value) in enumerate(zip(self.captions, self.values)):
+            caption.configure(font=small)
+            caption.grid_configure(pady=(px(10) if i >= 2 else 0, px(1)))
+            value.configure(font=self.font if i < 2 else number, width=1)
+        self.status.configure(font=self._font_at(max(9, px(14))), wraplength=2*col-px(12))
+        self.rule.pack_configure(padx=px(20))
+        self.calc.pack_configure(pady=px(12))
+        for i, w in enumerate((self.l_mul, self.ent, self.l_eq, self.l_prod)):
+            w.configure(font=number if i in (1, 3) else self._font_at(px(14), False))
+            w.grid(row=0, column=i, padx=px(5), sticky="ew")
+        self.ent.grid_configure(ipadx=px(7), ipady=px(2))
+        self.coef_preview.configure(font=number)
+        self.l_prod.configure(width=1)
+        self.calc.columnconfigure(3, minsize=number.measure("888.88") + 2*px(5) + px(4))
+        for grip in self.grips:
+            grip.config(font=self._font_at(min(16, max(8, px(10)))))
+        self._pick_title.configure(font=small, wraplength=2*col-px(8))
+        self._pick_title.pack_configure(pady=(0, px(7)))
+        self._pick_font = self._font_at(max(10, px(16)))
+        for button in self._pick_body.winfo_children():
+            button.configure(font=self._pick_font)
 
     def _press(self, e):
-        x, y = self.root.winfo_x(), self.root.winfo_y()
         self._dx = self._dy = None
-        if e.widget is self.grip:
-            self._grip_from = x+self.cur_w, y
-            with suppress(Exception):
-                self.grip.grab_set()
+        if e.widget in self.grips:
+            self._grip_from = SimpleNamespace(
+                grip=e.widget, side=self.grips[e.widget], scale=self.scale,
+                mouse_x=e.x_root, mouse_y=e.y_root,
+                x=self.root.winfo_x(), y=self.root.winfo_y(),
+                w=self.root.winfo_width(), h=self.root.winfo_height())
+            e.widget.grab_set()
         elif e.widget is not self.ent:
-            self._dx, self._dy = e.x_root-x, e.y_root-y
+            if self.root.focus_get() is self.ent:
+                self.root.focus_set()
+            self._dx = e.x_root - self.root.winfo_x()
+            self._dy = e.y_root - self.root.winfo_y()
 
     def _drag(self, e):
-        if self._grip_from is not None:
-            right, top = self._grip_from
-            w, h = max(40, right-e.x_root), max(24, e.y_root-top)
-            self._set_scale(max(w/self.base_w, h/self.base_h))
+        start = self._grip_from
+        if start is not None:
+            # 将位移投影到按下时的窗口对角线，水平、垂直和斜向拖动都可双向缩放。
+            dx = start.side * (e.x_root - start.mouse_x)
+            dy = e.y_root - start.mouse_y
+            change = (dx * start.w + dy * start.h) / (start.w**2 + start.h**2)
+            self._set_scale(start.scale * (1 + change))
         elif self._dx is not None:
             self.root.geometry(f"+{e.x_root-self._dx}+{e.y_root-self._dy}")
 
     def _release(self, e):
         if self._grip_from is not None:
+            self._grip_from.grip.grab_release()
             self._grip_from = None
-            with suppress(Exception):
-                self.grip.grab_release()
-
-    def _focus_ent(self, e=None):
-        with suppress(Exception):
-            self.root.after(1, self.ent.focus_force)
 
     def _zoom(self, factor: float):
         self._set_scale(self.scale * float(factor))
@@ -500,27 +577,37 @@ class Overlay:
         delta = getattr(e, "delta", 0) or (120 if getattr(e, "num", 0) == 4 else -120)
         self._zoom(SCALE_STEP if delta > 0 else 1.0 / SCALE_STEP)
 
-    def _set_scale(self, s: float, anchor: str = "right"):
+    def _set_scale(self, s: float):
         s = max(MIN_SCALE, min(MAX_SCALE, float(s)))
         if abs(s - self.scale) < 1e-3:
             return
+        start = self._grip_from
+        if start is None:
+            x, y, width = self.root.winfo_x(), self.root.winfo_y(), self.root.winfo_width()
+        else:
+            x, y, width = start.x, start.y, start.w
         self.scale = s
-        self.font = self._font_at(max(8, round(HEAD_SIZE*s)))
-        self.pad, self.gap = max(0, round(PAD*s)), max(2, round(GAP*s))
-        self.head.pack_configure(padx=self.pad, pady=(max(1, round(6*s)), 0))
-        for row in (self.row, self.calc):
-            row.pack_configure(padx=self.pad, pady=(0, max(1, round(8*s))))
-        for w in (*self.labels, self.ent):
-            w.config(font=self.font)
-            if w not in (self.l_wind, self.l_lat):
-                w.pack_configure(padx=(self.gap, 0))
-        with suppress(Exception):
-            self.grip.config(font=self._font_at(min(16, max(8, round(10*s)))))
-        self.win_w, self.win_h = max(120, round(self.base_w*s)), max(40, round(self.base_h*s))
-        sw, sh = self._screen()
-        x = self.root.winfo_x() + (self.cur_w-self.win_w if anchor == "right" else 0)
-        y = self.root.winfo_y()
-        self._position(self.win_w, min(x, sw-self.win_w), min(y, sh-self.win_h))
+        self._layout()
+        self.root.update_idletasks()
+        # 拖动时固定对侧边缘，滚轮缩放仍固定右边。
+        if start is None or start.side < 0:
+            x += width - self.root.winfo_reqwidth()
+        _position_window(self.root, x, y)
+
+    def _edit_coef(self, event):
+        self.coef_preview.place_forget()
+        self.ent.focus_set()
+        self.ent.selection_range(0, "end")
+        return "break"
+
+    def _show_coef(self, event=None):
+        self.coef_preview.place(relwidth=1, relheight=1)
+
+    def _coef_changed(self):
+        # 编辑时沿用纯数字快捷输入，离开输入框后显示实际乘数。
+        digits = self.coef.get()
+        self.coef_preview.config(text=digits if len(digits) < 2 else digits[0] + "." + digits[1:])
+        self._calc()
 
     def _calc(self):
         k = self._coef_value()
@@ -559,108 +646,73 @@ class Overlay:
                 if f"{exc!r}" != self._render_err or now - self._render_err_t > 10.0:
                     self._render_err, self._render_err_t = f"{exc!r}", now
                     Reader._log(f"窗口渲染出错（跳过这一帧，继续刷新）：{exc!r}")
-        self.root.after(POLL_MS, self._poll)
+        if not self._quitting:
+            self.root.after(POLL_MS, self._poll)
 
     def _render(self, st: dict):
         kind = st.get("kind")
         if kind in ("error", "status"):
-            self.ok = False
             self._choice_popup(None)
-            self._line1(st["text"], ERR if kind == "error" else DIM)
+            self._status(st["text"], ERR if kind == "error" else DIM)
             return
         self._choice_popup(st.get("choice_options") if st.get("need_choice") else None,
                            st.get("choice_hint") or "")
-        self.ok = bool(st.get("ok") or st.get("no_wind"))
-        if st.get("no_wind") or not self.ok:
-            text = "·  0 m/s（无风）" if self.ok else st.get("message", "识别中…")
-            self._line1(text, DIM)
+        if st.get("no_wind") or not st.get("ok"):
+            text = "0 m/s（无风）" if st.get("no_wind") else st.get("message", "识别中…")
+            self._status(text, DIM)
             return
-        self._resize(self.win_w)
-        for w in (self.l_ang, self.l_lon):
-            w.pack_configure(padx=(self.gap, 0))
+        self.status.place_forget()
         wind = st["wind"]
         ang = wind.get("theta_signed_deg", wind.get("theta_deg"))
         speed = st.get("speed")
         text = O.speed_text(st) + " m/s"
         if speed is not None and st.get("speed_locked"):
             text += f" {LOCK_MARK}"
-        self.l_wind.config(text=f"{wind_arrow(wind['theta_deg'])}  {text}", font=self.font,
-                           fg=DIM if speed is None else speed_color(speed))
-        self.l_ang.config(text="—" if ang is None else f"{ang:+.1f}°", font=self.font)
-        for lab, key, arrows, empty in ((self.l_lat, "lateral", LAT_ARROW, "—"),
-                                        (self.l_lon, "longitudinal", LON_ARROW, "")):
+        self.l_wind.config(text=f"{wind_arrow(wind['theta_deg'])}  {text}",
+                           fg=DIM if speed is None else speed_color(speed, self.reader.game))
+        self.l_ang.config(text="—" if ang is None else f"{ang:+.1f}°")
+        for lab, key, arrows in ((self.l_lat, "lateral", LAT_ARROW),
+                                 (self.l_lon, "longitudinal", LON_ARROW)):
             value = wind.get(key + "_abs")
             if value is None:
-                lab.config(text=empty, fg=DIM, font=self.font)
+                lab.config(text="—", fg=DIM)
             else:
                 arrow = arrows.get(wind[key + "_dir"], "·")
-                lab.config(text=f"{arrow}  {value:.2f}", fg=speed_color(value), font=self.font)
+                lab.config(text=f"{arrow}  {value:.2f}", fg=speed_color(value))
         self.lat_now = wind.get("lateral_abs")
         self._calc()
 
+    def _status(self, text, color):
+        self.lat_now = None
+        self._calc()
+        self.status.config(text=text, fg=color)
+        self.status.place(relwidth=1, relheight=1)
+
     def _choice_popup(self, options, hint: str = ""):
-        if not options:
-            if self.pick is not None:
-                self.pick.withdraw()
-            self._pick_key = None
+        # 置信度变化不重建按钮，避免鼠标按下时选项被替换。
+        key = (tuple(int(v) for v, _, _ in options), hint) if options else None
+        if key == self._pick_key:
             return
-        key = tuple((int(v), round(float(c), 2)) for v, c, _ in options) + (hint,)
-        if self.pick is None:
-            self._build_pick()
-        if key != self._pick_key:
-            pfont = self._font_at(max(10, round(PICK_SIZE * self.scale)))
-            head = hint or "风速拿不准"
-            if not head.endswith(("？", "?", "：")):
-                head += "，选一个："
-            self._pick_title.config(text=head, font=pfont)
-            for r in self._pick_body.winfo_children():
-                r.destroy()
-            for i, (v, _, _) in enumerate(options):
-                if i % PICK_PER_ROW == 0:
-                    row = tk.Frame(self._pick_body, bg=BG)
-                    row.pack(pady=(0, 3))
-                fg = speed_color(v)
-                b = tk.Label(row, text=str(int(v)), font=pfont,
-                             bg=BTN_BG, fg=fg, bd=1, relief="solid",
-                             padx=PICK_BTN_PADX, pady=PICK_BTN_PADY, cursor="hand2")
-                b.bind("<Button-1>", lambda e, v=v: self._choose(v))
-                b.bind("<Enter>", lambda e, w=b: w.config(bg=ACCENT, fg=BG))
-                b.bind("<Leave>", lambda e, w=b, c=fg: w.config(bg=BTN_BG, fg=c))
-                b.pack(side="left", padx=(0, 6))
-            self._pick_key = key
-        self.pick.deiconify()
-        self.pick.lift()
-        with suppress(Exception):
-            self.pick.attributes("-topmost", True)
-        self._place_pick()
-
-    def _build_pick(self):
-        p = tk.Toplevel(self.root)
-        p.overrideredirect(True)
-        p.configure(bg=BG)
-        with suppress(Exception):
-            p.attributes("-topmost", True)
-            p.attributes("-alpha", max(0.88, min(1.0, float(self._alpha) + 0.34)))
-        self._pick_title = tk.Label(p, bg=BG, fg=WARN)
-        self._pick_title.pack(pady=(PICK_PAD, 4))
-        self._pick_body = tk.Frame(p, bg=BG)
-        self._pick_body.pack()
-        self.pick = p
-        p.withdraw()
-
-    def _place_pick(self):
-        self.pick.update_idletasks()
-        w = max(self.pick.winfo_reqwidth(), self.win_w)
-        h = self.pick.winfo_reqheight()
-        sw, sh = self._screen()
-        x = max(0, min(self.root.winfo_x(), sw - w - 8))
-        y = self.root.winfo_y() + self.cur_h + 4
-        if y + h > sh - 8:
-            y = max(0, self.root.winfo_y() - h - 4)
-        self.pick.geometry(f"{w}x{h}+{x}+{y}")
+        self._pick_key = key
+        if not key:
+            self.pick.pack_forget()
+            return
+        self._pick_title.config(text=hint or "请选择实际风速（m/s）")
+        for button in self._pick_body.winfo_children():
+            button.destroy()
+        for i, value in enumerate(key[0]):
+            fg = speed_color(value, self.reader.game)
+            b = tk.Label(self._pick_body, text=str(value), font=self._pick_font,
+                         bg=BTN_BG, fg=fg, width=3, pady=3, cursor="hand2")
+            b.bind("<Button-1>", lambda e, v=value: self._choose(v))
+            b.bind("<Enter>", lambda e, w=b: w.config(bg=ACCENT, fg=BG))
+            b.bind("<Leave>", lambda e, w=b, c=fg: w.config(bg=BTN_BG, fg=c))
+            b.grid(row=i//PICK_PER_ROW, column=i%PICK_PER_ROW, padx=3, pady=2)
+        self.pick.pack(pady=(0, 10))
+        _position_window(self.root, self.root.winfo_x(), self.root.winfo_y())
 
     def _choose(self, value):
-        rec = getattr(self.reader, "rec", None)
+        rec = self.reader.rec
         if rec is not None:
             try:
                 rec.choose(value)
@@ -668,71 +720,12 @@ class Overlay:
             except Exception as exc:
                 Reader._log(f"备选风速递交失败：{exc!r}")
         self._choice_popup(None)
-
-    def _line1(self, text: str, color: str):
-        font, line1, line2, w = self._fit_error(text)
-        self.lat_now = None
-        self._calc()
-        self.l_wind.config(text=line1, fg=color, font=font)
-        self.l_lat.config(text=line2, fg=color, font=font)
-        for lab in (self.l_ang, self.l_lon):
-            lab.config(text="")
-            lab.pack_configure(padx=0)
-        self.l_lat.pack_configure(padx=0)
-        self._resize(w)
-
-    def _fit_error(self, text):
-        # 先缩字号，再放宽两行提示框，最后才截断。
-        pad = 2*self.pad + 8
-        small = max(9, round(ERR_MIN_SIZE*self.scale))
-        large = max(9, round(ERROR_SIZE*self.scale))
-        for size in range(large, small-1, -max(1, round(2*self.scale))):
-            font = self._font_at(size)
-            lines = self._two_lines(text, font, self.win_w-pad)
-            if max(map(font.measure, lines)) + pad <= self.win_w:
-                return font, *lines, self.win_w
-        font = self._font_at(small)
-        cap = max(self.win_w, int(self.root.winfo_screenwidth()*.90))
-        first, rest = self._two_lines(text, font, cap-pad)
-        last = self._take(rest, font, cap-pad, "…")
-        need = max(font.measure(first), font.measure(last)) + pad
-        return font, first, last, min(cap, max(self.win_w, need))
+        return "break"
 
     @lru_cache(maxsize=128)
-    def _font_at(self, size):
-        family, _, weight = ui_font(size)
+    def _font_at(self, size, bold=True):
+        family, _, weight = ui_font(size, bold)
         return tkfont.Font(root=self.root, family=family, size=size, weight=weight)
-
-    def _two_lines(self, text: str, font, width: int) -> tuple[str, str]:
-        if font.measure(text) <= width:
-            return text, ""
-        mid = len(text) // 2
-        cands = [i for i, ch in enumerate(text)
-                 if ch in "（(：:，,、；; " and abs(i - mid) <= 10]
-        cands.append(len(self._take(text, font, width)) or 1)
-        cuts = [i for i in cands if 0 < i < len(text)]
-        best = min(cuts, default=cands[-1],
-                   key=lambda i: max(font.measure(text[:i]), font.measure(text[i:])))
-        return text[:best], text[best:]
-
-    @staticmethod
-    def _take(text, font, width, suffix=""):
-        if font.measure(text) <= width:
-            return text
-        lo, hi = 0, len(text)
-        while lo < hi:
-            mid = (lo + hi + 1) // 2
-            if font.measure(text[:mid] + suffix) <= width:
-                lo = mid
-            else:
-                hi = mid - 1
-        return text[:lo] + suffix
-
-    def _resize(self, w: int):
-        sw = self.root.winfo_screenwidth()
-        w = int(min(max(w, self.win_w), sw - 20))
-        x = min(self.root.winfo_x()+self.cur_w-w, sw-w)
-        self._position(w, x, self.root.winfo_y())
 
     def quit(self) -> None:
         if self._quitting:
@@ -761,7 +754,7 @@ class Overlay:
         if self._menu_at:
             raw.append(self._menu_at)
         with suppress(Exception):
-            raw.append((self.root.winfo_rootx(), self.root.winfo_rooty(), self.cur_w, self.win_h))
+            raw.append((self.root.winfo_rootx(), self.root.winfo_rooty(), self.root.winfo_width(), self.root.winfo_height()))
         m = 10
         return [(x - m, y - m, w + 2 * m, h + 2 * m) for x, y, w, h in raw]
 
@@ -801,14 +794,15 @@ def _alpha_arg(v: str) -> float:
     except ValueError:
         raise argparse.ArgumentTypeError(f"透明度得是数字：{v!r}")
     if not (ALPHA_MIN <= a <= 1.0):
-        raise argparse.ArgumentTypeError(f"透明度 {a:g} 超出 {ALPHA_MIN}~1（默认 0.5）")
+        raise argparse.ArgumentTypeError(f"透明度 {a:g} 超出 {ALPHA_MIN}~1（默认 1）")
     return a
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="NSS 高尔夫风向 —— 桌面悬浮窗")
+    p = argparse.ArgumentParser(description="NSS 高尔夫风向 —— 桌面置顶读数窗口")
+    O.add_game_option(p)
     p.add_argument("--self-test", action="store_true", help="离线检查截图解码、备用定位和两份模板")
-    p.add_argument("--alpha", type=_alpha_arg, default=0.5,
-                   help=f"窗口不透明度 {ALPHA_MIN}~1，默认 0.5")
+    p.add_argument("--alpha", type=_alpha_arg, default=1.0,
+                   help=f"窗口不透明度 {ALPHA_MIN}~1，默认 1")
     return p
 
 def main(argv=None) -> int:
@@ -821,7 +815,14 @@ def main(argv=None) -> int:
             return 1
         print(f"NSS风向识别 {APP_VERSION} 自检通过")
         return 0
-    Overlay(args).run()
+    root = tk.Tk()
+    root.withdraw()
+    if args.game is None:
+        args.game = choose_game(root)
+        if args.game is None:
+            root.destroy()
+            return 0
+    Overlay(args, root).run()
     return 0
 
 if __name__ == "__main__":

@@ -6,14 +6,13 @@ import argparse
 import base64
 import io
 import json
-import math
 import os
 import socket
 import sys
 import time
 from contextlib import suppress
-from dataclasses import replace
 from pathlib import Path
+from statistics import median
 
 import numpy as np
 from PIL import Image
@@ -121,6 +120,8 @@ FINE_NOISE = .065     # 小于显示的 0.1° 步长，过滤静止时的压缩�
 FINE_AGREEMENT = .22
 TRACK_MAX_STEP = 45.
 TRACK_MAX_GAP = 2.
+STILL_SPAN = .4       # 主轴短时间内的最大摆幅
+STILL_RELEASE = .13   # 连续移动超过此值后恢复跟随
 
 def _sustained(count, start, now):
     """正常帧率下确认 3 秒。OBS 慢帧时，至少保留原 6 Hz 所需的连续证据。"""
@@ -151,10 +152,15 @@ def check_runtime() -> None:
     if fit is None or abs(fit["k"] - .8) > .01:
         raise RuntimeError("备用风盘定位自检失败")
     state = W.OcrState()
-    W.load_glyph_bank(GLYPH_BANK, state=state)
-    if W.glyph_bank_digits(state) != "0123456789":
-        raise RuntimeError("字形库自检失败")
-    if L.load(Path(GLYPH_BANK).with_name("speed_labels.npz")) is None:
+    count = W.load_glyph_bank(GLYPH_BANK, state=state)
+    if count != 10 or state.nssr is not state.bank or W.glyph_bank_digits(state) != "0123456789":
+        raise RuntimeError("NSS 和 NSSR 必须共用 0–9 各一个字形的模板库")
+    for digit, (glyph,) in state.bank.items():
+        _, _, best, _, uncertain = W._rank_glyph(glyph, state.bank)
+        if best != digit or uncertain:
+            raise RuntimeError(f"字形 {digit} 自检失败")
+    labels = L.load(Path(GLYPH_BANK).with_name("speed_labels.npz"))
+    if labels is None or labels.nssr is None:
         raise RuntimeError("整值库自检失败")
 
 def _obs_ws_config_paths() -> list[str]:
@@ -402,13 +408,23 @@ def make_source(source: str | None = None):
     return ObsWebSocketSource(source, cfg["host"], cfg["port"], cfg["password"],
                               WIDTH, HEIGHT, quality=QUALITY)
 
+GAMES = {"nss": "NSS", "nssr": "NSSR"}
+
+def add_game_option(parser):
+    parser.add_argument("--game", type=str.lower, choices=GAMES,
+                        help="指定游戏，省略时在启动时选择")
+
 class Recognizer:
+    game = "nss"
     mode = "legacy"
     angle_mode = "legacy"
     labels = None
 
     def __init__(self, args):
         self.args = args
+        self.game = getattr(args, "game", None) or "nss"
+        if self.game not in GAMES:
+            raise ValueError(self.game)
         angle_mode = os.getenv("NSS_ANGLE_MODE", "shadow").strip().lower()
         if angle_mode in ("shadow", "axis"):
             self.angle_mode = angle_mode
@@ -433,7 +449,8 @@ class Recognizer:
               f"{W.glyph_bank_digits(state=self.ocr)}）")
 
     def locate(self, rgb, *, prior_only=False) -> bool:
-        dials = W.find_dials(rgb, verbose=self.args.verbose, side=self.side, prior_only=prior_only)
+        dials = W.find_dials(rgb, verbose=self.args.verbose, side=self.side,
+                             prior_only=prior_only, game=self.game)
         if not dials:
             return False
         d = dials[0]
@@ -455,6 +472,9 @@ class Recognizer:
         self.last_dir = {}
 
     def _clear_turn(self):
+        self.pairs = []
+        self.still = None
+        self.preview_speed = self.pending_speed = None
         self.pending_turn = None
         self.fine_candidate = self.other_anchor = None
         self.flip_run = self.turn_run = 0
@@ -462,6 +482,16 @@ class Recognizer:
     def _break_streaks(self):
         self.zero_run = self.break_run = self.value_run = 0
         self.value_seen = None
+
+    def _preview_speed(self, fr):
+        # 只去掉未锁定、同色档的弱读数毛刺。原始候选和锁定投票不受影响。
+        value, previous = fr.speed, self.preview_speed
+        if (fr.speed_note and value and previous and value != previous
+                and value != self.pending_speed and W.wind_color(value) == W.wind_color(previous)):
+            self.pending_speed = value
+            return previous
+        self.preview_speed, self.pending_speed = value, None
+        return value
 
     def _update_lock(self, fr):
         now = time.time()
@@ -604,29 +634,22 @@ class Recognizer:
         label = L.inspect(rgb, d, self.labels)
         if label is not None:
             return d, label
-        points = L.ring_peaks(rgb, d)
-        if len(points) >= 42:
-            cx, cy, r = W.fit_circle_ls(points)
-            residual = abs(np.hypot(points[:, 0]-cx, points[:, 1]-cy) - r)
-            good = points[residual <= 0.035*d.r]
-            if len(good) >= 40:
-                cx, cy, r = W.fit_circle_ls(good)
-                if (math.hypot(cx-d.cx, cy-d.cy) <= d.r*0.13 and 0.92 < r/d.r < 1.08):
-                    aligned = replace(d, cx=cx, cy=cy, r=r, disc=None)
-                    label = L.inspect(rgb, aligned, self.labels)
-                    if label is not None:
-                        return aligned, label
+        aligned = W.align_ring(rgb, d)
+        if aligned is not None:
+            label = L.inspect(rgb, aligned, self.labels)
+            if label is not None:
+                return aligned, label
         return d, None
 
     def _inspect_label(self, rgb):
-        h, w = rgb.shape[:2]
-        if self.dial is not None and self.shape == (h, w):
+        if self.dial is not None and self.shape == rgb.shape[:2]:
             return self._probe_label(rgb, self.dial)
-        for side, (fx, fy, fr) in W.GAUGE_PRIORS:
-            if self.side is not None and self.side != side:
-                continue
-            d = W.Dial(W.KIND_GAUGE, fx*w, fy*h, fr*w, anchored_by="unit-" + side)
-            d, label = self._probe_label(rgb, d)
+        nssr = self.game == "nssr"
+        for d in W.prior_dials(rgb, self.side, nssr=nssr):
+            if nssr:
+                label = L.inspect(rgb, d, self.labels)
+            else:
+                d, label = self._probe_label(rgb, d)
             if label is not None:
                 return d, label
         return None, None
@@ -638,9 +661,14 @@ class Recognizer:
             W._calibrate_disc(rgb, d)
             self.dial, self.shape = d, rgb.shape[:2]
         result = self._recognize(rgb, label if self.mode == "hybrid" else None)
-        result.update(reader_mode=self.mode, angle_mode=self.angle_mode, lock_event=self.lock_event,
+        result.update(game=self.game, reader_mode=self.mode, angle_mode=self.angle_mode,
+                      lock_event=self.lock_event,
                       speed_locked=self.locked is not None and not result.get("no_wind"))
         if self.mode == "shadow":
+            actual = result.get("dial")
+            if actual is not None and (d is None or (actual.cx, actual.cy, actual.r)
+                                       != (d.cx, d.cy, d.r)):
+                label = L.inspect(rgb, actual, self.labels)
             result["label"] = label
             result["label_diff"] = ((label is not None) != (result.get("dial") is not None)
                                     or (label is not None and label.value != result.get("raw_speed")))
@@ -663,7 +691,8 @@ class Recognizer:
 
     def _recognize(self, rgb, label) -> dict:
         self.lock_event = self.lock_mismatch = ""
-        if self.dial is None or self.shape != rgb.shape[:2]:
+        cached = self.dial is not None and self.shape == rgb.shape[:2]
+        if not cached:
             now = time.time()
             # 只限制整帧搜索的频率。风盘重新出现时，两个角落每帧都可验证。
             prior_only = now - self.last_locate_t < RELOCATE_S
@@ -674,9 +703,16 @@ class Recognizer:
             if self.mode == "hybrid":
                 label = L.inspect(rgb, self.dial, self.labels)
         d = self.dial
-        verified = label is not None if self.mode == "hybrid" else W.gauge_verified(rgb, d)
-        if not verified:
-            return self._miss("风盘对不上")
+        # 新定位的风盘已经逐项验证。缓存失效时只复查两个角落，不等整帧搜索冷却。
+        if self.mode == "hybrid":
+            if label is None:
+                return self._miss("风盘对不上")
+        elif cached and not W.gauge_verified(rgb, d):
+            nearby = W.find_dials(rgb, prior_only=True, game=self.game)
+            if not nearby:
+                return self._miss("风盘对不上")
+            self.dial = d = nearby[0]
+            self.side = None
         self.dial_t = time.time()
         fr = W.read_wind(rgb, d, ocr_state=self.ocr, label=label, angle_mode=self.angle_mode)
         if fr.ok:
@@ -707,12 +743,13 @@ class Recognizer:
         elif self.choice_options:
             fr.speed = float(self.choice_options[0][0])
             fr.speed_note, fr.speed_range = "?", None
+        else:
+            fr.speed = self._preview_speed(fr)
         theta = self._flip_guard(fr.theta, fr.arrow.conf if fr.arrow else 1.0)
-        trusted = self._angle_confirmed(fr)
-        other = None
-        if trusted:
-            c = fr.arrow.comparison
-            other = c.legacy if c.used == "axis" else c.axis
+        # 两法相差超过 2° 时只允许辅助防抖，不放宽快速跟随的条件。
+        c = fr.arrow.comparison if self._angle_confirmed(fr, max_gap=5.) else None
+        trusted = c is not None and c.gap <= TRACK_MAX_GAP
+        other = (c.legacy if c.used == "axis" else c.axis) if c else None
         theta = self._steady_theta(theta, trusted=trusted, other=other)
         wind = W.wind_metrics(fr.speed, theta)
         self._hold_dir(wind, trusted=trusted)
@@ -723,13 +760,61 @@ class Recognizer:
                     choice_options=self.choice_options or [], choice_hint=self.choice_hint)
 
     @staticmethod
-    def _angle_confirmed(fr: W.FrameReading) -> bool:
+    def _angle_confirmed(fr: W.FrameReading, max_gap=TRACK_MAX_GAP) -> bool:
         arrow = fr.arrow
         if not arrow or arrow.relaxed or fr.band_source != "strict" or arrow.conf < .85:
             return False
         c = arrow.comparison
         return bool(c and c.weighted and not c.reason and c.axis_conf >= .8
-                    and c.gap is not None and c.gap <= TRACK_MAX_GAP)
+                    and c.gap is not None and c.gap <= max_gap)
+
+    def _filter_pair(self, theta, other):
+        """只在辅助测角稳定、两路变化不一致时抑制尖峰。用环形差值处理跨零。"""
+        pairs = self.pairs
+        if other is None or (pairs and W._ang_gap(other, pairs[-1][1]) > STILL_SPAN):
+            pairs.clear()
+            self.still = None
+        if other is None:
+            return theta
+        pairs.append((theta, other))
+        del pairs[:-11]
+        if len(pairs) < 2:
+            return theta
+        recent = pairs[-5:]
+        primary = [W.signed_angle(t - theta) for t, _ in recent]
+        guide = [W.signed_angle(a - other) for _, a in recent]
+        span = max(primary) - min(primary)
+        spread = max(guide) - min(guide)
+        axis = (other + median(guide[-3:])) % 360.
+        if self.still is not None:
+            base, anchor = self.still
+            # 两路重新稳定后，允许一次 0.1° 的小幅调整解除保持。
+            release = FINE_NOISE if max(span, spread) < .1 else STILL_RELEASE
+            if spread > STILL_SPAN or W._ang_gap(axis, anchor) > release:
+                self.still = None
+                pairs[:] = pairs[-1:]
+                return theta
+            # 初始几帧可能都偏向一侧。多数样本持续偏离时才校正，避免锁死首帧误差。
+            if len(pairs) == 11:
+                offsets = sorted(W.signed_angle(t - base) for t, _ in pairs)
+                if offsets[3] > .25 or offsets[-4] < -.25:
+                    base = (base + offsets[5]) % 360.
+                    self.still = base, anchor
+            return base
+        if spread > STILL_SPAN:
+            return theta
+        # 对于小幅往返，观察两次反向，再区分静止噪声与有意微调。
+        steps = [b-a for a, b in zip(primary, primary[1:])]
+        reversals = sum(x*y < 0 for x, y in zip(steps, steps[1:]))
+        if span > spread + .3:
+            if len(pairs) < 3:
+                return self.shown
+            theta = (theta + median(primary)) % 360.
+            self.still = theta, axis
+        elif max(span, spread) <= .25 and reversals >= 2:
+            theta = self.shown
+            self.still = theta, axis
+        return theta
 
     def _fine_theta(self, step, other, candidate, trusted):
         # 尖尾法和主轴法可能存在固定偏差，只比较各自相对上次显示时的变化。
@@ -752,6 +837,9 @@ class Recognizer:
 
     def _steady_theta(self, theta: float, *, trusted=False, other=None) -> float:
         """清晰的转向直接跟随实测角度。可疑大跳需复核，静止时仍平滑。"""
+        theta = self._filter_pair(theta, other)
+        if not trusted:
+            other = None
         if self.ema is None:
             self.other_anchor = other
             self.ema = self.shown = theta
@@ -894,14 +982,27 @@ def print_test_report(st: dict, rgb) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="OBS 直播风向识别，默认持续抓帧",
-        epilog='示例  python3 obs_live_wind_reader.py -t --obs-source "视频采集设备"')
+        epilog='示例  python3 obs_live_wind_reader.py --game nss -t --obs-source "视频采集设备"')
+    add_game_option(p)
     p.add_argument("-t", "--test", action="store_true", help="识别一帧，打印详情并退出")
     p.add_argument("-v", "--verbose", action="store_true", help="打印定位、耗时等细节")
     p.add_argument("--obs-source", help="OBS 源名（默认按采集设备类型自动识别）")
     return p
 
 def main(argv=None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not args.game:
+        if not sys.stdin or not sys.stdin.isatty():
+            parser.error("请用 --game nss 或 --game nssr 指定游戏")
+        while args.game not in GAMES:
+            try:
+                choice = input("选择游戏 [1] NSS  [2] NSSR （回车退出）> ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                return 0
+            if not choice:
+                return 0
+            args.game = {"1": "nss", "2": "nssr"}.get(choice, choice)
     try:
         src = make_source(args.obs_source)
     except Exception as exc:
@@ -923,6 +1024,7 @@ def main(argv=None) -> int:
             print("  排查：OBS 里该源在不在当前场景、有没有输出画面")
             return 2
         st = rec.recognize(rgb)
+        print("游戏", GAMES.get(st.get("game"), "未定位"))
         print_test_report(st, rgb)
         return 0 if st.get("ok") else 3
     clock = FrameClock()
@@ -958,7 +1060,8 @@ def main(argv=None) -> int:
             if now - last_print >= 0.2:
                 last_print = now
                 fps = frames / max(now - t_start, 1e-6)
-                print(f"\r[{fps:5.1f} 次/秒] {line_for(st)}", end=" "*6, flush=True)
+                game = GAMES.get(st.get("game"), "未定位")
+                print(f"\r[{fps:5.1f} 次/秒] {game}  {line_for(st)}", end=" "*6, flush=True)
     except KeyboardInterrupt:
         print()
     finally:
